@@ -13,6 +13,8 @@ import {
   recordWafHardBlock,
   noteWafRecovery,
   getWafHardBlockCount,
+  getGlobalWafCircuitState,
+  resetGlobalWafCircuit,
 } from "../core/waf-isolation.ts";
 import {
   getAccountCooldownInfo,
