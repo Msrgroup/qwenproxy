@@ -27,6 +27,62 @@ interface WafBlockState {
 
 const states = new Map<string, WafBlockState>();
 
+// A burst of hard WAF blocks across DISTINCT accounts indicates an
+// upstream-wide challenge wave. Stop admitting NEW streams briefly; existing
+// streams are deliberately untouched.
+const GLOBAL_WAF_WINDOW_MS = 60_000;
+const GLOBAL_WAF_THRESHOLD = 3;
+const GLOBAL_WAF_COOLDOWN_MS = 30_000;
+let globalWafBlocks: Array<{ accountId: string; timestamp: number }> = [];
+let globalWafOpenUntil = 0;
+
+export interface GlobalWafCircuitState {
+  open: boolean;
+  failuresInWindow: number;
+  retryAfterMs: number;
+  openUntil: number | null;
+}
+
+export function getGlobalWafCircuitState(now = Date.now()): GlobalWafCircuitState {
+  if (globalWafOpenUntil > 0 && globalWafOpenUntil <= now) {
+    globalWafOpenUntil = 0;
+    globalWafBlocks = [];
+  }
+  globalWafBlocks = globalWafBlocks.filter(
+    (block) => now - block.timestamp < GLOBAL_WAF_WINDOW_MS,
+  );
+  const blockedAccounts = new Set(globalWafBlocks.map((block) => block.accountId));
+  const open = globalWafOpenUntil > now;
+  return {
+    open,
+    failuresInWindow: blockedAccounts.size,
+    retryAfterMs: open ? globalWafOpenUntil - now : 0,
+    openUntil: open ? globalWafOpenUntil : null,
+  };
+}
+
+function recordGlobalWafBlock(accountId: string, now: number): void {
+  globalWafBlocks = globalWafBlocks.filter(
+    (block) => now - block.timestamp < GLOBAL_WAF_WINDOW_MS,
+  );
+  if (!globalWafBlocks.some((block) => block.accountId === accountId)) {
+    globalWafBlocks.push({ accountId, timestamp: now });
+  }
+  const blockedAccounts = new Set(globalWafBlocks.map((block) => block.accountId));
+  if (blockedAccounts.size >= GLOBAL_WAF_THRESHOLD) {
+    globalWafOpenUntil = Math.max(globalWafOpenUntil, now + GLOBAL_WAF_COOLDOWN_MS);
+    logger.error(
+      `[WafIsolation] Global WAF circuit opened after hard blocks on ${blockedAccounts.size} accounts in ${Math.round(GLOBAL_WAF_WINDOW_MS / 1000)}s; new streams paused for ${Math.round(GLOBAL_WAF_COOLDOWN_MS / 1000)}s`,
+    );
+  }
+}
+
+/** Test/admin helper. Does not affect active streams or per-account quarantine. */
+export function resetGlobalWafCircuit(): void {
+  globalWafBlocks = [];
+  globalWafOpenUntil = 0;
+}
+
 export interface WafBlockResult {
   cooldownMs: number;
   fingerprintRotated: true;
@@ -66,6 +122,7 @@ export function recordWafHardBlock(accountId: string): WafBlockResult {
   const state = getState(accountId);
   state.consecutiveHardBlocks += 1;
   state.lastBlockAt = Date.now();
+  recordGlobalWafBlock(accountId, state.lastBlockAt);
 
   const base = config.captcha.accountCooldownMs;
   const cap = config.captcha.hardBlockMaxCooldownMs;

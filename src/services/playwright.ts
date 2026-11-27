@@ -60,6 +60,7 @@ import { loadAccounts, type QwenAccount } from "../core/accounts.ts";
 // only depends on config/logger, so playwright -> account-concurrency stays
 // acyclic, while the reverse direction would drag the browser layer into core.
 import { hasActiveAccountLease } from "../core/account-concurrency.ts";
+import { runWhenAccountStreamsDrained } from "../core/stream-registry.ts";
 import { config } from "../core/config.ts";
 import { maskEmail, logger } from "../core/logger.ts";
 import { Mutex } from "../core/mutex.ts";
@@ -5270,14 +5271,21 @@ export async function closePlaywrightForAccount(
 // identity (cookies/storage persist in the profile dir). Fire-and-forget — the
 // quarantine is already applied; a failed close must not abort it.
 setWafContextResetListener((accountId: string) => {
-  if (!accountPages.has(accountId)) return;
-  void closePlaywrightForAccount(accountId).catch((error: unknown) => {
-    console.warn(
-      `[Playwright] WAF context reset failed for ${accountId}: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
+  const deferred = runWhenAccountStreamsDrained(accountId, () => {
+    if (!accountPages.has(accountId)) return;
+    void closePlaywrightForAccount(accountId).catch((error: unknown) => {
+      console.warn(
+        `[Playwright] WAF context reset failed for ${accountId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    });
   });
+  if (deferred) {
+    logger.warn(
+      `[Playwright] Deferring WAF context reset for ${accountId} until active streams drain`,
+    );
+  }
 });
 
 export async function closeAllPlaywright(): Promise<void> {

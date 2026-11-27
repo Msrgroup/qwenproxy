@@ -523,6 +523,12 @@ export function classifyRetryAction(
   // rotate to another account (each attempt re-syncs on its own account).
   // Do NOT park the account with a 300s cooldown: rotation across accounts
   // is already guarded by triedAccounts, preventing pool collapse.
+  // Preserve typed WAF failures from the personalization path before the
+  // broader PersonalizationSyncError branch can turn them into account rotation.
+  if (err instanceof RetryableQwenStreamError && isAntiBotError(err)) {
+    return makeRetryAction("anti_bot");
+  }
+
   if (err instanceof PersonalizationSyncError) {
     return makeRetryAction("personalization_sync_failed", {
       switchAccount: true,

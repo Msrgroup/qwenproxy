@@ -14,11 +14,11 @@ import {
 } from "../../core/account-model-limits.ts";
 import { mapClientModelToQwen } from "../../core/model-alias.ts";
 import { markAccountSuccessful, markAccountFailed, getAccountsByPriority } from "../../core/account-priority.ts";
-import { recordWafHardBlock, noteWafRecovery } from "../../core/waf-isolation.ts";
+import { recordWafHardBlock, noteWafRecovery, getGlobalWafCircuitState } from "../../core/waf-isolation.ts";
 import { isCaptchaRecoveryInBackoff } from "../../services/captcha-coordinator.ts";
 import { loadAccounts, type QwenAccount } from "../../core/accounts.ts";
 import { config, type ChatMode } from "../../core/config.ts";
-import { ClientAbortedError, UpstreamRateLimit, ValidationError } from "../../core/errors.ts";
+import { ClientAbortedError, ServiceUnavailable, UpstreamRateLimit, ValidationError } from "../../core/errors.ts";
 import {
   assertPromptWithinLimits,
   truncatePromptToIntelligentLimit,
@@ -63,6 +63,7 @@ import {
 	syncQwenRequestPersonalization,
 	updateLogicalThreadState,
 } from "../../services/qwen.ts";
+import { WafChallengeError } from "../../services/qwen-errors.ts";
 import type { TokenEstimationContext } from "../../services/token-estimation-metrics.ts";
 import {
   buildContextMeterSnapshot,
@@ -441,6 +442,17 @@ export async function acquireUpstreamStream(
 	} = params;
 
 	const completionId = "chatcmpl-" + uuidv4();
+	const wafCircuit = getGlobalWafCircuitState();
+	if (wafCircuit.open) {
+		const retryAfterMs = wafCircuit.retryAfterMs;
+		const circuitError = new ServiceUnavailable(
+			`Qwen upstream temporarily paused by the global WAF circuit breaker. Retry in about ${Math.max(1, Math.ceil(retryAfterMs / 1000))}s.`,
+		) as ServiceUnavailable & { retryAfterMs: number; upstreamStatus: number; wafCircuitOpen: boolean };
+		circuitError.retryAfterMs = retryAfterMs;
+		circuitError.upstreamStatus = 503;
+		circuitError.wafCircuitOpen = true;
+		return { error: circuitError, completionId, allOnCooldown: false, retryAfterMs };
+	}
 	// Sticky thread binding is independent of forceNewChat. forceNewChat only
 	// means "open a fresh upstream chat", not "forget which account owned the
 	// logical conversation".
@@ -1210,6 +1222,7 @@ async function tryCreateStreamWithRetry(
 						params.requestPersonalizationInstruction ?? "";
 					let personalizationApplied = false;
 					let syncFailure: string | null = null;
+					let syncError: unknown = null;
 					try {
 						// Hard deadline for the whole sync (browser ops each have
 						// their own 60s timeout; several sequential stuck ops can
@@ -1237,6 +1250,7 @@ async function tryCreateStreamWithRetry(
 							},
 							(error) => {
 								syncSettled = true;
+								syncError = error;
 								syncFailure =
 									error instanceof Error ? error.message : String(error);
 								return false;
@@ -1271,6 +1285,7 @@ async function tryCreateStreamWithRetry(
 					// account) instead of degrading to inline. An empty instruction has
 					// nothing to guarantee (plain chat), so it stays best-effort.
 					if (instruction && !personalizationApplied) {
+						if (syncError instanceof WafChallengeError) throw syncError;
 						throw new PersonalizationSyncError(
 							`personalization sync not confirmed for ${currentAccountEmail}: ${syncFailure ?? "settings response did not confirm the instruction"}`,
 						);

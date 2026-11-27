@@ -71,6 +71,7 @@ export {
 import {
   isRetryableFetchErrorMessage,
   RetryableQwenStreamError,
+  WafChallengeError,
   QwenUpstreamError,
   QwenSessionExpiredError,
   QwenUpstreamUnavailableError,
@@ -2042,8 +2043,8 @@ async function syncQwenRequestPersonalizationInternal(
       } catch {}
     }
     if (looksLikeAntiBotChallengeText(raw)) {
-      logger.warn(`[Qwen] WAF challenge detected during personalization for ${cacheKey}; failing fast for account rotation`);
-      return false;
+      logger.warn(`[Qwen] WAF challenge detected during personalization for ${cacheKey}; propagating typed WAF error for account isolation`);
+      throw new WafChallengeError();
     }
   }
 

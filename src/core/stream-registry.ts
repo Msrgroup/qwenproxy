@@ -1,5 +1,7 @@
 import { metrics } from "./metrics.js";
 
+const accountDrainListeners = new Map<string, Set<() => void>>();
+
 const activeStreams = new Map<
   string,
   {
@@ -30,6 +32,9 @@ export function registerStream(
 
   activeStreams.set(key, { emittedChunk: false, ...entry });
   metrics.gauge("streams.active", activeStreams.size);
+  if (existing && existing.accountId !== entry.accountId) {
+    notifyAccountStreamsDrained(existing.accountId);
+  }
 }
 
 export function getStream(key: string): ReturnType<typeof activeStreams.get> {
@@ -62,8 +67,52 @@ export function getStreamKeyBySessionAndResponse(
 }
 
 export function removeStream(key: string): void {
+  const removed = activeStreams.get(key);
   activeStreams.delete(key);
   metrics.gauge("streams.active", activeStreams.size);
+  if (removed) notifyAccountStreamsDrained(removed.accountId);
+}
+
+export function hasActiveStreamsForAccount(accountId: string): boolean {
+  for (const entry of activeStreams.values()) {
+    if (entry.accountId === accountId) return true;
+  }
+  return false;
+}
+
+/**
+ * Run a context-reset callback only after all streams for this account have
+ * drained. Returns true when the callback had to be deferred.
+ */
+export function runWhenAccountStreamsDrained(
+  accountId: string,
+  callback: () => void,
+): boolean {
+  if (!hasActiveStreamsForAccount(accountId)) {
+    callback();
+    return false;
+  }
+  let listeners = accountDrainListeners.get(accountId);
+  if (!listeners) {
+    listeners = new Set();
+    accountDrainListeners.set(accountId, listeners);
+  }
+  listeners.add(callback);
+  return true;
+}
+
+function notifyAccountStreamsDrained(accountId: string): void {
+  if (hasActiveStreamsForAccount(accountId)) return;
+  const listeners = accountDrainListeners.get(accountId);
+  if (!listeners) return;
+  accountDrainListeners.delete(accountId);
+  for (const callback of listeners) {
+    try {
+      callback();
+    } catch {
+      // A cleanup callback must not break stream finalization.
+    }
+  }
 }
 
 /**
