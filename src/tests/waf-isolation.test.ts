@@ -271,13 +271,14 @@ test("stream transfer drains the source account when the destination key is empt
   });
 
   assert.equal(transferStream(sourceKey, destinationKey, ""), true);
-  assert.equal(sourceAccountReset, true);
+  assert.equal(sourceAccountReset, false);
   assert.equal(destinationAccountReset, false);
-  assert.equal(hasActiveStreamsForAccount(sourceAccountId), false);
+  assert.equal(hasActiveStreamsForAccount(sourceAccountId), true);
   assert.equal(hasActiveStreamsForAccount(destinationAccountId), true);
   assert.equal(getStream(destinationKey)?.accountId, sourceAccountId);
 
   removeStream(destinationKey);
+  assert.equal(sourceAccountReset, true);
   assert.equal(destinationAccountReset, false);
   removeStream(destinationOtherKey);
   assert.equal(destinationAccountReset, true);
