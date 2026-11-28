@@ -84,9 +84,6 @@ import {
 	shouldRetryInvalidInputOnSameAccount,
 } from "./retry-policy.ts";
 
-/** How many alternate accounts a single request may try after a WAF challenge. */
-const MAX_ANTI_BOT_ROTATIONS = 3;
-
 /**
  * Hard deadline for the whole personalization sync. A normal sync takes ~2s;
  * a stuck account page (closed context / WAF) can otherwise hold each browser
@@ -538,7 +535,6 @@ export async function acquireUpstreamStream(
 	const configuredAccounts = resolved.configuredAccounts;
 	const triedAccountIds = new Set<string>();
 	let lastError: any = null;
-	let antiBotRotations = 0;
 
 	while (account) {
 		// A WAF burst may open the global circuit while this request is rotating
@@ -807,7 +803,7 @@ export async function acquireUpstreamStream(
 			if (stickyAccountMustRotate) {
 				if (!quotaInfo) {
 					console.warn(
-						`⚠️  [Chat] Sticky account unavailable (${isAntiBotError(lastError) ? "waf_challenge" : "upstream failure"}); trying another account with full context.`,
+						`⚠️  [Chat] Sticky account unavailable (${isAntiBotError(lastError) ? "waf_challenge" : "upstream failure"}); evaluating the failure policy.`,
 					);
 				}
 			} else {
@@ -815,39 +811,17 @@ export async function acquireUpstreamStream(
 			}
 		}
 
-		// The inner retry loop already replayed this account and tried to clear the
-		// challenge. Hand the request to one other account rather than failing it
-		// outright, then stop: walking the whole pool would only get every account
-		// challenged in turn and multiply the solver budget by the pool size.
+		// An explicit upstream WAF/CAPTCHA challenge is an access denial.
+		// Record the account-level quarantine and stop this request. Never retry
+		// on another account or alter browser identity to get around the denial.
 		if (isAntiBotError(lastError)) {
-			// Hard block: the challenge was NOT solved here. Quarantine with an
-			// escalating window AND rotate the device fingerprint + reset the
-			// browser context, so the account does not return from cooldown on the
-			// same identity the WAF already flagged (upstream account-isolation).
 			recordWafHardBlock(accountId);
-
-			if (antiBotRotations >= MAX_ANTI_BOT_ROTATIONS) {
-				console.warn(
-					`⚠️  [Chat] WAF challenge retries exhausted | ${accountEmail} | no further rotation`,
-				);
-				break;
-			}
-
-			const nextAfterChallenge = getNextAvailableAccount(triedAccountIds, quotaModel);
-			if (!nextAfterChallenge) {
-				console.warn(
-					`⚠️  [Chat] WAF challenge retries exhausted | ${accountEmail} | no other account available`,
-				);
-				break;
-			}
-
-			antiBotRotations++;
 			console.warn(
-				`🔄 [Chat] WAF challenge on ${accountEmail}; retrying on ${maskEmail(nextAfterChallenge.email)}`,
+				`🚫 [Chat] Upstream WAF challenge on ${accountEmail}; stopping without retry or account rotation.`,
 			);
-			account = nextAfterChallenge;
-			continue;
+			break;
 		}
+
 
 		if (isToolcallDebugEnabled()) {
 			logger.debug("[chat] account failed, rotating", {
