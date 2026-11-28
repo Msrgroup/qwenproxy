@@ -150,33 +150,26 @@ async function buildPromptFromMessages(
       );
 
       if (imageParts.length > 0 && isCurrentMessage) {
-        try {
-          if (!uploadHeaders) {
-            const { cookie, userAgent, bxV, bxUa, bxUmidtoken } =
-              await getBasicHeaders();
-            uploadHeaders = {
-              cookie,
-              "user-agent": userAgent,
-              "bx-ua": bxUa,
-              "bx-umidtoken": bxUmidtoken,
-              "bx-v": bxV,
-            };
-          }
-          const { text, files } = await processImagesForQwen(
-            msg.content as any[],
-            uploadHeaders,
-          );
-          contentStr = text;
-          allFiles.push(...files);
-          currentFiles.push(...files);
-        } catch (err: unknown) {
-          const errMsg = err instanceof Error ? err.message : "Unknown error";
-          console.error("[Chat] Failed to process images:", errMsg);
-          contentStr = (msg.content as any[])
-            .filter((p: any) => p.type === "text")
-            .map((p: any) => p.text)
-            .join("\n");
+        if (!uploadHeaders) {
+          const { cookie, userAgent, bxV, bxUa, bxUmidtoken } =
+            await getBasicHeaders();
+          uploadHeaders = {
+            cookie,
+            "user-agent": userAgent,
+            "bx-ua": bxUa,
+            "bx-umidtoken": bxUmidtoken,
+            "bx-v": bxV,
+          };
         }
+        // Attachment processing is fail-closed. processImagesForQwen throws
+        // typed request errors on failure; do not downgrade to text-only.
+        const { text, files } = await processImagesForQwen(
+          msg.content as any[],
+          uploadHeaders,
+        );
+        contentStr = text;
+        allFiles.push(...files);
+        currentFiles.push(...files);
       } else {
         contentStr = (msg.content as any[])
           .filter((p: any) => p.type === "text")
