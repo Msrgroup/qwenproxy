@@ -1,5 +1,5 @@
 import { config, type ChatMode, isStatelessChatMode } from "../../core/config.ts";
-import { ContextLengthExceededError, ValidationError } from "../../core/errors.ts";
+import { ContextLengthExceededError } from "../../core/errors.ts";
 import { getModelContextWindow } from "../../core/model-registry.ts";
 import {
   assertPromptWithinLimits,
@@ -135,32 +135,32 @@ export async function buildFinalContext(
     requestedPersonalization &&
     isRequestPersonalizationWithinLimit(personalizationInstruction);
 
-  // Agent instructions and tools ride ONLY the account-level personalization
-  // (confirmed before the completion request is sent — the real Qwen client
-  // also never sends a system prompt in the completions payload). When the
-  // channel cannot carry them, fail loud instead of degrading to inline.
-  if (completeInstructions && !useRequestPersonalization) {
-    if (requestedPersonalization) {
-      throw new ContextLengthExceededError(
-        `System instructions and tools (${Buffer.byteLength(personalizationInstruction, "utf8")} bytes) exceed the personalization payload limit (${config.qwen.maxPersonalizationBytes} bytes) and are no longer sent inline. Raise QWEN_MAX_PERSONALIZATION_BYTES or reduce the instruction size.`,
-      );
-    }
-    if (!isTitleGenerationRequest) {
-      throw new ValidationError(
-        "Agent instructions can only be delivered via Qwen account personalization, but QWEN_PERSONALIZATION_FROM_REQUEST is disabled. Re-enable it or remove the system instructions from the request.",
-      );
-    }
+  // Qwen's native completions endpoint accepts a single user message, not
+  // OpenAI system-role messages. The legacy account-personalization mode writes
+  // agent instructions into account-wide settings, which also affects manual
+  // Qwen chats in Firefox and can leak Hermes tool instructions across chats.
+  // Therefore inline delivery is the safe default; account-level personalization
+  // remains an explicit opt-in for deployments that intentionally dedicate
+  // their Qwen accounts to this proxy.
+  if (
+    completeInstructions &&
+    requestedPersonalization &&
+    !useRequestPersonalization
+  ) {
+    throw new ContextLengthExceededError(
+      `System instructions and tools (${Buffer.byteLength(personalizationInstruction, "utf8")} bytes) exceed the personalization payload limit (${config.qwen.maxPersonalizationBytes} bytes). Reduce the instruction size or use inline delivery by setting QWEN_PERSONALIZATION_FROM_REQUEST=false.`,
+    );
   }
   const estimatedTokens = estimateTokenCount(
     completeInstructions,
     activePrompt,
   );
-  // Instructions are delivered exclusively via account-level personalization;
-  // the prompt carries only the conversation. Title generation does not sync
-  // personalization, so it keeps its (small) instructions inline.
+  // In the safe default mode, keep instructions scoped to this request by
+  // prefixing the single user prompt. Never mutate account-wide Personalization.
+  // The legacy opt-in mode continues to use the verified account setting.
   const finalPrompt =
-    isTitleGenerationRequest && completeInstructions
-      ? `${completeInstructions}\n${activePrompt}`
+    completeInstructions && !useRequestPersonalization
+      ? `${completeInstructions}\n\n${activePrompt}`
       : activePrompt;
 
   // Truncation is deferred to tryCreateStreamWithRetry, which runs after the
