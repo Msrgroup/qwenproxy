@@ -302,3 +302,50 @@ test("Personalization: structured WAF 401 is not treated as expired authenticati
     "an unstructured 401 must retain the existing auth-refresh behavior",
   );
 });
+
+
+test("Personalization: disabling GET verification skips settings reads but still requires POST echo", async () => {
+  const { config } = await import("../core/config.ts");
+  const originalVerifyGet = config.qwen.personalizationVerifyGet;
+  const originalFetch = globalThis.fetch;
+  const instruction = "verified by update response only";
+  let getCalls = 0;
+  let updateCalls = 0;
+  config.qwen.personalizationVerifyGet = false;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("/api/v2/users/user/settings/update")) {
+      updateCalls++;
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: { personalization: { instruction, enable_for_new_chat: true } },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/v2/users/user/settings")) {
+      getCalls++;
+      return new Response(
+        JSON.stringify({ success: true, data: { personalization: {} } }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return originalFetch(input, init);
+  }) as typeof globalThis.fetch;
+
+  try {
+    const { syncQwenRequestPersonalization } = await import("../services/qwen.ts");
+    const applied = await syncQwenRequestPersonalization(
+      instruction,
+      "personalization-no-get-test",
+      { model: "qwen3.7-plus", forceSync: true },
+    );
+    assert.equal(applied, true);
+    assert.equal(getCalls, 0, "verify-get=false must skip the settings GET");
+    assert.equal(updateCalls, 1, "the personalization update must still be sent once");
+  } finally {
+    config.qwen.personalizationVerifyGet = originalVerifyGet;
+    globalThis.fetch = originalFetch;
+  }
+});
