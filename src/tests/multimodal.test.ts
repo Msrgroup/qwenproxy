@@ -239,3 +239,103 @@ test("processImagesForQwen re-uploads remote HTTP files to Qwen OSS", async () =
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test("processImagesForQwen preserves audio attachment metadata for Qwen", async () => {
+  const originalFetch = globalThis.fetch;
+  const remoteUrl = "https://example.com/audio/voice-note.mp3";
+  const audioBuffer = Buffer.from("mock-audio");
+  let stsFileType = "";
+
+  globalThis.fetch = async (input: any, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url === remoteUrl) {
+      return new Response(audioBuffer, {
+        status: 200,
+        headers: { "Content-Type": "audio/mpeg" },
+      });
+    }
+    if (url.includes("/api/v2/files/getstsToken")) {
+      const body = JSON.parse(String(init?.body || "{}"));
+      stsFileType = body.filetype;
+      assert.strictEqual(body.filename, "voice-note.mp3");
+      return new Response(
+        JSON.stringify({
+          success: true,
+          request_id: "audio-req",
+          data: {
+            access_key_id: "ak",
+            access_key_secret: "sk",
+            security_token: "token",
+            file_url: "https://oss.example/voice-note.mp3?signature=secret",
+            file_path: "uploads/voice-note.mp3",
+            file_id: "audio-file-123",
+            bucketname: "bucket",
+            region: "oss-region",
+            endpoint: "oss.example",
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    return originalFetch(input, init);
+  };
+
+  try {
+    const result = await processImagesForQwen(
+      [{ type: "audio_url", audio_url: { url: remoteUrl } }],
+      {
+        cookie: "token=mock",
+        "user-agent": "mock",
+        "bx-ua": "mock-bx-ua",
+        "bx-umidtoken": "mock-bx-umidtoken",
+        "bx-v": "2.5.36",
+      },
+    );
+
+    assert.strictEqual(stsFileType, "audio");
+    assert.strictEqual(result.files.length, 1);
+    assert.strictEqual(result.files[0].type, "audio");
+    assert.strictEqual(result.files[0].showType, "audio");
+    assert.strictEqual(result.files[0].file_class, "audio");
+    assert.strictEqual(result.files[0].file_type, "audio/mpeg");
+    assert.strictEqual(result.files[0].id, "audio-file-123");
+    assert.strictEqual(result.files[0].url, "https://oss.example/voice-note.mp3");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("processImagesForQwen rejects failed remote attachments instead of silently dropping them", async () => {
+  const originalFetch = globalThis.fetch;
+  const remoteUrl = "https://example.com/audio/unavailable.mp3";
+
+  globalThis.fetch = async (input: any, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url === remoteUrl) {
+      return new Response("upstream unavailable", { status: 503 });
+    }
+    return originalFetch(input, init);
+  };
+
+  try {
+    await assert.rejects(
+      processImagesForQwen(
+        [
+          { type: "text", text: "Please transcribe this audio" },
+          { type: "audio_url", audio_url: { url: remoteUrl } },
+        ],
+        {
+          cookie: "token=mock",
+          "user-agent": "mock",
+          "bx-ua": "mock-bx-ua",
+          "bx-umidtoken": "mock-bx-umidtoken",
+          "bx-v": "2.5.36",
+        },
+      ),
+      /Failed to download or upload the remote attachment/,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
