@@ -1741,7 +1741,6 @@ async function createQwenBrowserResponse(
   } catch (error) {
     await cancel().catch(() => {});
     throw error;
-  } finally {
   }
 }
 
