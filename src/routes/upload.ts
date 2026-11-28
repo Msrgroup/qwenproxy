@@ -721,15 +721,15 @@ export async function processImagesForQwen(
           );
           fileUrl = await uploadToOSS(remoteMedia.buffer, stsData, filename);
           fileId = stsData.file_id;
-        } catch (err: any) {
+        } catch (err: unknown) {
           if (err instanceof UnsafeRemoteUrlError) {
-            console.warn(`[Upload] Blocked unsafe remote media URL: ${err.message}`);
-            continue;
+            throw new ValidationError("Attachment URL is not allowed");
           }
-          console.warn(
-            `[Upload] Failed to re-upload remote media, skipping attachment: ${err.message}`,
+          // Never silently omit a requested attachment and continue with a
+          // text-only prompt: clients would believe the file was delivered.
+          throw new ServiceUnavailable(
+            "Failed to download or upload the remote attachment",
           );
-          continue;
         }
       } else if (mediaUrl.startsWith("data:")) {
         try {
@@ -754,9 +754,12 @@ export async function processImagesForQwen(
           );
           fileUrl = await uploadToOSS(buffer, stsData, filename);
           fileId = stsData.file_id;
-        } catch (err: any) {
-          console.error("❌ [Upload] Failed to upload media:", err.message);
-          continue;
+        } catch {
+          // A failed embedded-media upload must fail the request rather than
+          // silently sending a prompt with the attachment removed.
+          throw new ServiceUnavailable(
+            "Failed to upload the embedded media attachment",
+          );
         }
       }
 
