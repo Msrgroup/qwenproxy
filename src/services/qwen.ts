@@ -9,7 +9,9 @@ import { v4 as uuidv4 } from "uuid";
 import {
   UpstreamRateLimit,
   ClientAbortedError,
+  ServiceUnavailable,
 } from "../core/errors.ts";
+import { getGlobalWafCircuitState } from "../core/waf-isolation.ts";
 import { buildQwenRequestHeaders, getQwenWebVersion } from "./qwen-headers.ts";
 import { qwenOrigin, qwenUrl } from "./qwen-url.ts";
 import { config, type ChatMode, isLocalChatMode } from "../core/config.ts";
@@ -71,6 +73,7 @@ export {
 import {
   isRetryableFetchErrorMessage,
   RetryableQwenStreamError,
+  WafChallengeError,
   QwenUpstreamError,
   QwenSessionExpiredError,
   QwenUpstreamUnavailableError,
@@ -89,6 +92,23 @@ import {
 } from "./qwen-chat-pool.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function assertGlobalWafAdmissionOpen(): void {
+  const circuit = getGlobalWafCircuitState();
+  if (!circuit.open) return;
+
+  const error = new ServiceUnavailable(
+    `Qwen upstream temporarily paused by the global WAF circuit breaker. Retry in about ${Math.max(1, Math.ceil(circuit.retryAfterMs / 1000))}s.`,
+  ) as ServiceUnavailable & {
+    retryAfterMs: number;
+    upstreamStatus: number;
+    wafCircuitOpen: boolean;
+  };
+  error.retryAfterMs = circuit.retryAfterMs;
+  error.upstreamStatus = 503;
+  error.wafCircuitOpen = true;
+  throw error;
+}
 
 const BROWSER_STREAM_BINDING = "__qwenProxyStreamEvent";
 const BROWSER_ABORTERS_KEY = "__qwenProxyAborters";
@@ -2042,8 +2062,8 @@ async function syncQwenRequestPersonalizationInternal(
       } catch {}
     }
     if (looksLikeAntiBotChallengeText(raw)) {
-      logger.warn(`[Qwen] WAF challenge detected during personalization for ${cacheKey}; failing fast for account rotation`);
-      return false;
+      logger.warn(`[Qwen] WAF challenge detected during personalization for ${cacheKey}; propagating typed WAF error for account isolation`);
+      throw new WafChallengeError();
     }
   }
 
@@ -3110,6 +3130,10 @@ async function createQwenStreamInternal(
       // request must not resend full context on another account.
       throw new ClientAbortedError("client aborted before completion request");
     }
+    // The request may have waited in the account stream-lock queue after its
+    // outer admission check. Re-check here, immediately before upstream work,
+    // so a circuit opened during that wait cannot admit a new Qwen request.
+    assertGlobalWafAdmissionOpen();
   };
 
   const phase = (name: string) => {

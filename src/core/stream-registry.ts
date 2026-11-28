@@ -1,5 +1,7 @@
 import { metrics } from "./metrics.js";
 
+const accountDrainListeners = new Map<string, Set<() => void>>();
+
 const activeStreams = new Map<
   string,
   {
@@ -30,10 +32,52 @@ export function registerStream(
 
   activeStreams.set(key, { emittedChunk: false, ...entry });
   metrics.gauge("streams.active", activeStreams.size);
+  if (existing && existing.accountId !== entry.accountId) {
+    notifyAccountStreamsDrained(existing.accountId);
+  }
 }
 
 export function getStream(key: string): ReturnType<typeof activeStreams.get> {
   return activeStreams.get(key);
+}
+
+/**
+ * Atomically move a live stream to its public/original key.
+ *
+ * Unlike removeStream()+registerStream(), this never exposes a false
+ * zero-active-stream window to deferred account cleanup. If the destination
+ * already tracks the previous attempt, it is superseded as in registerStream.
+ */
+export function transferStream(
+  fromKey: string,
+  toKey: string,
+  targetResponseId?: string,
+): boolean {
+  if (fromKey === toKey) return activeStreams.has(fromKey);
+  const source = activeStreams.get(fromKey);
+  if (!source) return false;
+
+  const previousTarget = activeStreams.get(toKey);
+  if (
+    previousTarget &&
+    previousTarget.abortController !== source.abortController
+  ) {
+    previousTarget.abortController.abort();
+  }
+
+  activeStreams.delete(fromKey);
+  activeStreams.set(toKey, {
+    ...source,
+    ...(targetResponseId === undefined ? {} : { targetResponseId }),
+  });
+  metrics.gauge("streams.active", activeStreams.size);
+
+  // The moved source stream remains active under its new key. Only the
+  // destination's previous account can lose its final registered stream.
+  if (previousTarget && previousTarget.accountId !== source.accountId) {
+    notifyAccountStreamsDrained(previousTarget.accountId);
+  }
+  return true;
 }
 
 export function getStreamKeysBySessionId(sessionId: string): string[] {
@@ -62,8 +106,52 @@ export function getStreamKeyBySessionAndResponse(
 }
 
 export function removeStream(key: string): void {
+  const removed = activeStreams.get(key);
   activeStreams.delete(key);
   metrics.gauge("streams.active", activeStreams.size);
+  if (removed) notifyAccountStreamsDrained(removed.accountId);
+}
+
+export function hasActiveStreamsForAccount(accountId: string): boolean {
+  for (const entry of activeStreams.values()) {
+    if (entry.accountId === accountId) return true;
+  }
+  return false;
+}
+
+/**
+ * Run a context-reset callback only after all streams for this account have
+ * drained. Returns true when the callback had to be deferred.
+ */
+export function runWhenAccountStreamsDrained(
+  accountId: string,
+  callback: () => void,
+): boolean {
+  if (!hasActiveStreamsForAccount(accountId)) {
+    callback();
+    return false;
+  }
+  let listeners = accountDrainListeners.get(accountId);
+  if (!listeners) {
+    listeners = new Set();
+    accountDrainListeners.set(accountId, listeners);
+  }
+  listeners.add(callback);
+  return true;
+}
+
+function notifyAccountStreamsDrained(accountId: string): void {
+  if (hasActiveStreamsForAccount(accountId)) return;
+  const listeners = accountDrainListeners.get(accountId);
+  if (!listeners) return;
+  accountDrainListeners.delete(accountId);
+  for (const callback of listeners) {
+    try {
+      callback();
+    } catch {
+      // A cleanup callback must not break stream finalization.
+    }
+  }
 }
 
 /**

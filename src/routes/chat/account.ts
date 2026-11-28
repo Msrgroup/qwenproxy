@@ -14,11 +14,11 @@ import {
 } from "../../core/account-model-limits.ts";
 import { mapClientModelToQwen } from "../../core/model-alias.ts";
 import { markAccountSuccessful, markAccountFailed, getAccountsByPriority } from "../../core/account-priority.ts";
-import { recordWafHardBlock, noteWafRecovery } from "../../core/waf-isolation.ts";
+import { recordWafHardBlock, noteWafRecovery, getGlobalWafCircuitState } from "../../core/waf-isolation.ts";
 import { isCaptchaRecoveryInBackoff } from "../../services/captcha-coordinator.ts";
 import { loadAccounts, type QwenAccount } from "../../core/accounts.ts";
 import { config, type ChatMode } from "../../core/config.ts";
-import { ClientAbortedError, UpstreamRateLimit, ValidationError } from "../../core/errors.ts";
+import { ClientAbortedError, ServiceUnavailable, UpstreamRateLimit, ValidationError } from "../../core/errors.ts";
 import {
   assertPromptWithinLimits,
   truncatePromptToIntelligentLimit,
@@ -63,6 +63,7 @@ import {
 	syncQwenRequestPersonalization,
 	updateLogicalThreadState,
 } from "../../services/qwen.ts";
+import { WafChallengeError } from "../../services/qwen-errors.ts";
 import type { TokenEstimationContext } from "../../services/token-estimation-metrics.ts";
 import {
   buildContextMeterSnapshot,
@@ -211,6 +212,26 @@ export interface StreamCreationFailure {
 	completionId: string;
 	allOnCooldown: boolean;
 	retryAfterMs?: number;
+}
+
+function createGlobalWafCircuitFailure(
+	completionId: string,
+): StreamCreationFailure | null {
+	const circuit = getGlobalWafCircuitState();
+	if (!circuit.open) return null;
+
+	const retryAfterMs = circuit.retryAfterMs;
+	const error = new ServiceUnavailable(
+		`Qwen upstream temporarily paused by the global WAF circuit breaker. Retry in about ${Math.max(1, Math.ceil(retryAfterMs / 1000))}s.`,
+	) as ServiceUnavailable & {
+		retryAfterMs: number;
+		upstreamStatus: number;
+		wafCircuitOpen: boolean;
+	};
+	error.retryAfterMs = retryAfterMs;
+	error.upstreamStatus = 503;
+	error.wafCircuitOpen = true;
+	return { error, completionId, allOnCooldown: false, retryAfterMs };
 }
 
 export interface AcquireParams {
@@ -441,6 +462,8 @@ export async function acquireUpstreamStream(
 	} = params;
 
 	const completionId = "chatcmpl-" + uuidv4();
+	const initialCircuitFailure = createGlobalWafCircuitFailure(completionId);
+	if (initialCircuitFailure) return initialCircuitFailure;
 	// Sticky thread binding is independent of forceNewChat. forceNewChat only
 	// means "open a fresh upstream chat", not "forget which account owned the
 	// logical conversation".
@@ -518,6 +541,11 @@ export async function acquireUpstreamStream(
 	let antiBotRotations = 0;
 
 	while (account) {
+		// A WAF burst may open the global circuit while this request is rotating
+		// between accounts. Do not start another upstream attempt after it opens.
+		const circuitFailure = createGlobalWafCircuitFailure(completionId);
+		if (circuitFailure) return circuitFailure;
+
 		const accountId = account.id;
 		const accountEmail = maskEmail(account.email);
 
@@ -707,6 +735,17 @@ export async function acquireUpstreamStream(
 			lastError = result.error;
 		} catch (err: any) {
 			lastError = err;
+		}
+
+		// A circuit-open response is an admission decision, not an account
+		// failure. Return it directly instead of rotating through the pool.
+		if ((lastError as any)?.wafCircuitOpen === true) {
+			return {
+				error: lastError,
+				completionId,
+				allOnCooldown: false,
+				retryAfterMs: (lastError as any).retryAfterMs,
+			};
 		}
 
 		// The request signal is shared by every account attempt. Once the client
@@ -1210,6 +1249,7 @@ async function tryCreateStreamWithRetry(
 						params.requestPersonalizationInstruction ?? "";
 					let personalizationApplied = false;
 					let syncFailure: string | null = null;
+					let syncError: unknown = null;
 					try {
 						// Hard deadline for the whole sync (browser ops each have
 						// their own 60s timeout; several sequential stuck ops can
@@ -1237,6 +1277,7 @@ async function tryCreateStreamWithRetry(
 							},
 							(error) => {
 								syncSettled = true;
+								syncError = error;
 								syncFailure =
 									error instanceof Error ? error.message : String(error);
 								return false;
@@ -1271,6 +1312,7 @@ async function tryCreateStreamWithRetry(
 					// account) instead of degrading to inline. An empty instruction has
 					// nothing to guarantee (plain chat), so it stays best-effort.
 					if (instruction && !personalizationApplied) {
+						if (syncError instanceof WafChallengeError) throw syncError;
 						throw new PersonalizationSyncError(
 							`personalization sync not confirmed for ${currentAccountEmail}: ${syncFailure ?? "settings response did not confirm the instruction"}`,
 						);
@@ -1300,6 +1342,14 @@ async function tryCreateStreamWithRetry(
 					params.contextModelId ?? params.model,
 					{ accountId: currentAccountId },
 				);
+				// Re-check immediately before the upstream call. The circuit can open
+				// while this attempt waits for a lease or personalization sync; this
+				// synchronous gate prevents that queued request from being admitted.
+				const admissionCircuitFailure = createGlobalWafCircuitFailure(
+					params.completionId,
+				);
+				if (admissionCircuitFailure) throw admissionCircuitFailure.error;
+
 				// Bound the whole acquire with a hard deadline: a silent hang in any
 				// phase (mutex wait, header capture, fetch metadata, internal retries)
 				// fails fast and retryable instead of blocking the request for minutes
@@ -1501,6 +1551,10 @@ async function tryCreateStreamWithRetry(
 			// Release the lease on failure — the stream was never created or
 			// will not be consumed by the caller.
 			accountLease?.release();
+			// Do not rotate or retry while the global WAF circuit is open.
+			if ((err as any)?.wafCircuitOpen === true) {
+				return { success: false, error: err };
+			}
 		}
 
 		attemptsLeft--;
