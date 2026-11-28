@@ -243,3 +243,38 @@ test("stream transfer drains the superseded account without draining the new one
   removeStream(originalKey);
   assert.equal(newAccountReset, true);
 });
+
+
+test("stream transfer drains the source account when the destination key is empty", () => {
+  const sourceAccountId = "waf-stream-transfer-source-only";
+  const destinationAccountId = "waf-stream-transfer-destination-only";
+  const sourceKey = "waf-stream-transfer-source-only-key";
+  const destinationKey = "waf-stream-transfer-empty-target-key";
+  let sourceAccountReset = false;
+  let destinationAccountReset = false;
+
+  const entry = (accountId: string) => ({
+    abortController: new AbortController(),
+    accountId,
+    uiSessionId: "waf-stream-transfer-empty-target-session",
+    targetResponseId: "",
+    headers: {},
+  });
+  registerStream(sourceKey, entry(sourceAccountId));
+  runWhenAccountStreamsDrained(sourceAccountId, () => {
+    sourceAccountReset = true;
+  });
+  runWhenAccountStreamsDrained(destinationAccountId, () => {
+    destinationAccountReset = true;
+  });
+
+  assert.equal(transferStream(sourceKey, destinationKey, ""), true);
+  assert.equal(sourceAccountReset, true);
+  assert.equal(destinationAccountReset, false);
+  assert.equal(hasActiveStreamsForAccount(sourceAccountId), false);
+  assert.equal(hasActiveStreamsForAccount(destinationAccountId), false);
+  assert.equal(getStream(destinationKey)?.accountId, sourceAccountId);
+
+  removeStream(destinationKey);
+  assert.equal(destinationAccountReset, true);
+});
