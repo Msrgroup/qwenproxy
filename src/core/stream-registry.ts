@@ -41,6 +41,43 @@ export function getStream(key: string): ReturnType<typeof activeStreams.get> {
   return activeStreams.get(key);
 }
 
+/**
+ * Atomically move a live stream to its public/original key.
+ *
+ * Unlike removeStream()+registerStream(), this never exposes a false
+ * zero-active-stream window to deferred account cleanup. If the destination
+ * already tracks the previous attempt, it is superseded as in registerStream.
+ */
+export function transferStream(
+  fromKey: string,
+  toKey: string,
+  targetResponseId?: string,
+): boolean {
+  if (fromKey === toKey) return activeStreams.has(fromKey);
+  const source = activeStreams.get(fromKey);
+  if (!source) return false;
+
+  const previousTarget = activeStreams.get(toKey);
+  if (
+    previousTarget &&
+    previousTarget.abortController !== source.abortController
+  ) {
+    previousTarget.abortController.abort();
+  }
+
+  activeStreams.delete(fromKey);
+  activeStreams.set(toKey, {
+    ...source,
+    ...(targetResponseId === undefined ? {} : { targetResponseId }),
+  });
+  metrics.gauge("streams.active", activeStreams.size);
+
+  if (previousTarget && previousTarget.accountId !== source.accountId) {
+    notifyAccountStreamsDrained(previousTarget.accountId);
+  }
+  return true;
+}
+
 export function getStreamKeysBySessionId(sessionId: string): string[] {
   const keys: string[] = [];
   for (const [key, entry] of activeStreams.entries()) {
