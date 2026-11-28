@@ -28,7 +28,7 @@ const { PersonalizationSyncError } = await import("../services/qwen.ts");
 const { ValidationError } = await import("../core/errors.ts");
 
 // ---------------------------------------------------------------------------
-// context.ts — the instruction channel is personalization-only
+// context.ts — request-scoped inline delivery is the safe default
 // ---------------------------------------------------------------------------
 
 test("new chat: instructions ride only the personalization, never the prompt", async () => {
@@ -53,28 +53,25 @@ test("new chat: instructions ride only the personalization, never the prompt", a
   assert.ok(ctx.finalPrompt.includes("hello"));
 });
 
-test("personalization disabled: instruction-bearing request fails loud", async () => {
+test("personalization disabled: instructions stay request-scoped in the prompt", async () => {
   const original = config.qwen.personalizationFromRequest;
   config.qwen.personalizationFromRequest = false;
   try {
-    await assert.rejects(
-      buildFinalContext({
-        messages: [{ role: "user", content: "hello" }],
-        systemPrompt: "SYSTEM RULES",
-        toolInstructions: "",
-        prompt: "User: hello\n\n",
-        currentPrompt: "User: hello\n\n",
-        modelId: "qwen3.7-plus",
-        enableThinking: false,
-        conversationKey: null,
-        hasExplicitConversationKey: false,
-      }),
-      (error: unknown) => {
-        assert.ok(error instanceof ValidationError);
-        assert.match(error.message, /QWEN_PERSONALIZATION_FROM_REQUEST/);
-        return true;
-      },
-    );
+    const ctx = await buildFinalContext({
+      messages: [{ role: "user", content: "hello" }],
+      systemPrompt: "SYSTEM RULES",
+      toolInstructions: "TOOLS BLOCK",
+      prompt: "User: hello\n\n",
+      currentPrompt: "User: hello\n\n",
+      modelId: "qwen3.7-plus",
+      enableThinking: false,
+      conversationKey: null,
+      hasExplicitConversationKey: false,
+    });
+    assert.strictEqual(ctx.requestPersonalizationInstruction, null);
+    assert.ok(ctx.finalPrompt.includes("SYSTEM RULES"));
+    assert.ok(ctx.finalPrompt.includes("TOOLS BLOCK"));
+    assert.ok(ctx.finalPrompt.includes("hello"));
   } finally {
     config.qwen.personalizationFromRequest = original;
   }
@@ -143,10 +140,10 @@ test("retry policy: unconfirmed personalization rotates accounts", () => {
 });
 
 // ---------------------------------------------------------------------------
-// e2e — the request fails instead of degrading to inline
+// e2e — the explicit legacy personalization mode still fails closed when sync is unconfirmed
 // ---------------------------------------------------------------------------
 
-test("e2e: unconfirmed personalization fails the request (no inline fallback, no completion sent)", async () => {
+test("e2e: explicit account-personalization mode fails closed when sync is unconfirmed", async () => {
   // Force every personalization sync to report "not applied" (mock-mode hook
   // in qwen.ts). With a non-empty system instruction the request MUST fail
   // with 503 personalization_unavailable instead of sending the instructions
