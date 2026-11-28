@@ -56,7 +56,7 @@ test("hard WAF block quarantines the account without changing browser identity",
   const result = recordWafHardBlock(acc);
 
   assert.equal(result.fingerprintRotated, false);
-  assert.notEqual(
+  assert.equal(
     getFingerprintProfile(acc).seed,
     before.seed,
     "WAF quarantine must not mutate browser identity",
