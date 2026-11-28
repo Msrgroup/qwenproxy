@@ -594,15 +594,12 @@ const CHAT_INPUT_APPEAR_TIMEOUT_MS = 15_000;
 const CHAT_INPUT_ACTION_TIMEOUT_MS = 10_000;
 
 /**
- * A challenge blocking the chat page makes the send button inert, so header
- * capture would wait out its whole timeout and report the account as broken.
- * Clearing the challenge first is what keeps that from cooling down a healthy
- * account for five minutes.
+ * Dismiss benign overlay modals that can block the chat input. CAPTCHA/WAF
+ * challenges are intentionally left untouched for manual handling through
+ * the upstream's supported verification flow.
  */
-async function clearVisibleChallenge(page: Page): Promise<void> {
+async function dismissBlockingModals(page: Page): Promise<void> {
   if (page.isClosed()) return;
-  // Do not automatically solve or bypass upstream CAPTCHA/WAF challenges.
-  // Leave them visible for manual completion through the supported UI.
 
   // 2. Dismiss any overlay modals (Welcome to Qwen, Terms/Consent, Whats New, etc.)
   // that can block the chat textarea or send button
@@ -2242,7 +2239,7 @@ export async function startEmailOtpLogin(
     }).catch(() => {});
     await sleep(1000);
 
-    await clearVisibleChallenge(acctPage);
+    await dismissBlockingModals(acctPage);
 
     const requestId = crypto.randomUUID();
     const evalRes: any = await acctPage.evaluate(
@@ -3076,7 +3073,7 @@ async function loginViaUi(
 
     // In Qwen Web, if the page opens on the default email OTP panel, click "Log in with a password"
     // (supporting English, Portuguese, Spanish, Chinese) to reveal the standard email + password form.
-    await clearVisibleChallenge(page);
+    await dismissBlockingModals(page);
 
     const isPasswordInputPresent = async () => {
       return (await page.locator('input[type="password"], input[name="password"]').count().catch(() => 0)) > 0;
@@ -3880,7 +3877,7 @@ export async function captureQwenHeaders(
     /** Type the probe message and send it, then wait out the grace window. */
     const triggerSend = async (attempt: number) => {
       if (settled || page.isClosed()) return;
-      await clearVisibleChallenge(page);
+      await dismissBlockingModals(page);
       if (settled || page.isClosed()) return;
 
       if (attempt === 1 && typeof page.context === "function") {
