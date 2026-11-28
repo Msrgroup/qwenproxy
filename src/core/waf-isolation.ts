@@ -10,7 +10,8 @@
  *  - closes the account's Playwright context so the next use re-initializes
  *    with the rotated profile (cookies/storage persist in the profile dir).
  *
- * Strictly per-account: a block on one account never touches another's state.
+ * Per-account quarantine remains isolated. The separate global circuit only
+ * pauses admission of new streams after a burst across distinct accounts.
  */
 import { config } from "./config.ts";
 import { logger } from "./logger.ts";
@@ -65,7 +66,12 @@ function recordGlobalWafBlock(accountId: string, now: number): void {
   globalWafBlocks = globalWafBlocks.filter(
     (block) => now - block.timestamp < GLOBAL_WAF_WINDOW_MS,
   );
-  if (!globalWafBlocks.some((block) => block.accountId === accountId)) {
+  const existingBlock = globalWafBlocks.find(
+    (block) => block.accountId === accountId,
+  );
+  if (existingBlock) {
+    existingBlock.timestamp = now;
+  } else {
     globalWafBlocks.push({ accountId, timestamp: now });
   }
   const blockedAccounts = new Set(globalWafBlocks.map((block) => block.accountId));
