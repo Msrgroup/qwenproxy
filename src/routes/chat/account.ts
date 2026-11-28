@@ -1331,18 +1331,11 @@ async function tryCreateStreamWithRetry(
 				const acquireDeadline = new Promise<never>((_, reject) => {
 					const checkDeadline = async () => {
 						try {
-							const { isCaptchaRecoveryActive } = await import(
-								"../../services/captcha-coordinator.ts"
-							);
 							const { isPlaywrightInitializing } = await import(
 								"../../services/playwright.ts"
 							);
-							if (
-								currentAccountId &&
-								(isCaptchaRecoveryActive(currentAccountId) ||
-									isPlaywrightInitializing(currentAccountId))
-							) {
-								// Captcha solver is actively solving puzzle or browser is launching/initializing; extend deadline by 30s
+							if (currentAccountId && isPlaywrightInitializing(currentAccountId)) {
+								// Browser startup/initialization is still in progress; extend the deadline.
 								acquireDeadlineTimer = setTimeout(checkDeadline, 30_000);
 								acquireDeadlineTimer.unref?.();
 								return;
