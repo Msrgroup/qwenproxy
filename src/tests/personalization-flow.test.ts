@@ -192,3 +192,181 @@ test("Personalization: error propagation from syncQwenRequestPersonalization", a
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test("Personalization: structured WAF challenge on settings GET is terminal", async () => {
+  const originalRealFlow = process.env.TEST_PERSONALIZATION_REAL_FLOW;
+  process.env.TEST_PERSONALIZATION_REAL_FLOW = "true";
+  const originalFetch = globalThis.fetch;
+  let updateCalls = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("/api/v2/users/user/settings/update")) {
+      updateCalls++;
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("/api/v2/users/user/settings")) {
+      return new Response(
+        JSON.stringify({ success: false, data: { code: "waf_challenge" } }),
+        { status: 401, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return originalFetch(input, init);
+  }) as typeof globalThis.fetch;
+
+  try {
+    const { syncQwenRequestPersonalization } = await import("../services/qwen.ts");
+    const { WafChallengeError } = await import("../services/qwen-errors.ts");
+    await assert.rejects(
+      syncQwenRequestPersonalization("test instruction", "waf-get-test", {
+        model: "qwen3.7-plus",
+      }),
+      (error: unknown) => error instanceof WafChallengeError,
+    );
+    assert.equal(updateCalls, 0, "a WAF-blocked GET must not be followed by a POST");
+  } finally {
+    if (originalRealFlow === undefined) {
+      delete process.env.TEST_PERSONALIZATION_REAL_FLOW;
+    } else {
+      process.env.TEST_PERSONALIZATION_REAL_FLOW = originalRealFlow;
+    }
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Personalization: structured WAF challenge on settings update stays terminal", async () => {
+  const originalRealFlow = process.env.TEST_PERSONALIZATION_REAL_FLOW;
+  process.env.TEST_PERSONALIZATION_REAL_FLOW = "true";
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("/api/v2/users/user/settings/update")) {
+      return new Response(
+        JSON.stringify({ success: false, data: { code: "waf_challenge" } }),
+        { status: 401, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/v2/users/user/settings")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            personalization: { instruction: "previous instruction", enable_for_new_chat: true },
+            ui: { largeTextAsFile: false, splitLargeChunks: false, autoTags: false, title: { auto: false } },
+            mcp_remind: false,
+            memory: { enable_memory: false, enable_history_memory: false },
+            tools_enabled: { web_search: false, code_interpreter: false },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return originalFetch(input, init);
+  }) as typeof globalThis.fetch;
+
+  try {
+    const { syncQwenRequestPersonalization } = await import("../services/qwen.ts");
+    const { WafChallengeError } = await import("../services/qwen-errors.ts");
+    const { classifyRetryAction } = await import("../routes/chat/retry-policy.ts");
+    let caught: unknown;
+    try {
+      await syncQwenRequestPersonalization("new instruction", "waf-post-test", {
+        model: "qwen3.7-plus",
+      });
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof WafChallengeError);
+    const policy = classifyRetryAction(caught);
+    assert.equal(policy.reason, "anti_bot");
+    assert.equal(policy.retryable, false);
+    assert.equal(policy.switchAccount, false);
+  } finally {
+    if (originalRealFlow === undefined) {
+      delete process.env.TEST_PERSONALIZATION_REAL_FLOW;
+    } else {
+      process.env.TEST_PERSONALIZATION_REAL_FLOW = originalRealFlow;
+    }
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
+test("Personalization: structured WAF 401 is not treated as expired authentication", async () => {
+  const { isBrowserUnauthorizedPayload } = await import("../services/qwen.ts");
+  const waf = JSON.stringify({ success: false, data: { code: "waf_challenge" } });
+  const unauthorized = JSON.stringify({ success: false, data: { code: "Unauthorized" } });
+
+  assert.equal(
+    isBrowserUnauthorizedPayload(401, "application/json", waf),
+    false,
+    "a WAF denial must not trigger token refresh or request replay",
+  );
+  assert.equal(
+    isBrowserUnauthorizedPayload(401, "application/json", unauthorized),
+    true,
+    "a genuine unauthorized response must still trigger token refresh",
+  );
+  assert.equal(
+    isBrowserUnauthorizedPayload(401, "text/html", "<html>login</html>"),
+    true,
+    "an unstructured 401 must retain the existing auth-refresh behavior",
+  );
+});
+
+
+test("Personalization: disabling GET verification skips settings reads but still requires POST echo", async () => {
+  const { config } = await import("../core/config.ts");
+  const originalVerifyGet = config.qwen.personalizationVerifyGet;
+  const originalRealFlow = process.env.TEST_PERSONALIZATION_REAL_FLOW;
+  process.env.TEST_PERSONALIZATION_REAL_FLOW = "true";
+  const originalFetch = globalThis.fetch;
+  const instruction = "verified by update response only";
+  let getCalls = 0;
+  let updateCalls = 0;
+  config.qwen.personalizationVerifyGet = false;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("/api/v2/users/user/settings/update")) {
+      updateCalls++;
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: { personalization: { instruction, enable_for_new_chat: true } },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/v2/users/user/settings")) {
+      getCalls++;
+      return new Response(
+        JSON.stringify({ success: true, data: { personalization: {} } }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return originalFetch(input, init);
+  }) as typeof globalThis.fetch;
+
+  try {
+    const { syncQwenRequestPersonalization } = await import("../services/qwen.ts");
+    const applied = await syncQwenRequestPersonalization(
+      instruction,
+      "personalization-no-get-test",
+      { model: "qwen3.7-plus", forceSync: true },
+    );
+    assert.equal(applied, true);
+    assert.equal(getCalls, 0, "verify-get=false must skip the settings GET");
+    assert.equal(updateCalls, 1, "the personalization update must still be sent once");
+  } finally {
+    if (originalRealFlow === undefined) {
+      delete process.env.TEST_PERSONALIZATION_REAL_FLOW;
+    } else {
+      process.env.TEST_PERSONALIZATION_REAL_FLOW = originalRealFlow;
+    }
+    config.qwen.personalizationVerifyGet = originalVerifyGet;
+    globalThis.fetch = originalFetch;
+  }
+});

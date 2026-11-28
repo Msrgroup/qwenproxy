@@ -980,21 +980,44 @@ interface BrowserTextResponse {
   raw: string;
 }
 
+function hasStructuredWafChallengeCode(value: any): boolean {
+  const codes = [
+    value?.code,
+    value?.error_code,
+    value?.errorCode,
+    value?.data?.code,
+    value?.data?.error_code,
+    value?.data?.errorCode,
+    value?.error?.code,
+    value?.error?.type,
+    value?.data?.error?.code,
+  ];
+  return codes.some(
+    (code) =>
+      typeof code === "string" &&
+      ["waf_challenge", "wafchallenge", "fail_sys_user_validate", "rgv587_error", "anti_bot_challenge"]
+        .includes(code.trim().toLowerCase()),
+  );
+}
+
 export function isBrowserUnauthorizedPayload(status: number, contentType: string, raw: string): boolean {
-  if (status === 401) return true;
-  if (!raw) return false;
+  if (!raw) return status === 401;
   const ct = (contentType || "").toLowerCase();
   if (ct && !ct.includes("json") && !raw.trimStart().startsWith("{")) {
-    return false;
+    return status === 401;
   }
   try {
     const parsed = JSON.parse(raw);
-    if (!parsed || parsed.success !== false) return false;
+    // A structured WAF denial is not an expired session. Refreshing and
+    // replaying it only repeats a request that Qwen has explicitly blocked.
+    if (hasStructuredWafChallengeCode(parsed)) return false;
+    if (!parsed || parsed.success !== false) return status === 401;
     const code = String(parsed.data?.code || parsed.code || "").toLowerCase();
     const details = String(
       parsed.data?.details || parsed.details || parsed.message || "",
     ).toLowerCase();
     return (
+      status === 401 ||
       code === "unauthorized" ||
       code === "unauthenticated" ||
       details.includes("token has expired") ||
@@ -1004,7 +1027,7 @@ export function isBrowserUnauthorizedPayload(status: number, contentType: string
       details.includes("401")
     );
   } catch {
-    return false;
+    return status === 401;
   }
 }
 
@@ -1096,7 +1119,6 @@ export async function requestQwenTextInBrowser(
 
           let needsRefresh = response.status === 401;
           if (
-            !needsRefresh &&
             raw &&
             (!contentType ||
               contentType.toLowerCase().includes("json") ||
@@ -1104,12 +1126,24 @@ export async function requestQwenTextInBrowser(
           ) {
             try {
               const j = JSON.parse(raw);
-              if (j && j.success === false) {
-                const code = String(j.data?.code || j.code || "").toLowerCase();
+              const code = String(
+                j?.data?.code || j?.code || j?.error?.code || "",
+              ).toLowerCase();
+              const isWafChallenge = [
+                "waf_challenge",
+                "wafchallenge",
+                "fail_sys_user_validate",
+                "rgv587_error",
+                "anti_bot_challenge",
+              ].includes(code);
+              if (isWafChallenge) {
+                needsRefresh = false;
+              } else if (j && j.success === false) {
                 const details = String(
                   j.data?.details || j.details || j.message || "",
                 ).toLowerCase();
                 needsRefresh =
+                  response.status === 401 ||
                   code === "unauthorized" ||
                   code === "unauthenticated" ||
                   details.includes("token has expired") ||
@@ -1347,6 +1381,34 @@ async function requestQwenPersonalizationInBrowser(
   );
   const { raw, json } = await readJsonTextResponse(response);
   return { status: response.status, raw, json };
+}
+
+/**
+ * Qwen may report a WAF challenge as a structured JSON error instead of an
+ * HTML challenge page. Keep that terminal classification at the transport
+ * boundary so callers never mistake it for a generic personalization failure
+ * and rotate accounts in response to an explicit access denial.
+ */
+function isStructuredPersonalizationWafResponse(response: {
+  status: number;
+  raw: string;
+  json: any;
+}): boolean {
+  if (looksLikeAntiBotChallengeText(response.raw)) return true;
+
+  return hasStructuredWafChallengeCode(response.json);
+}
+
+function assertNoWafChallengeResponse(
+  response: { status: number; raw: string; json: any },
+  operation: "settings GET" | "settings update",
+): void {
+  if (!isStructuredPersonalizationWafResponse(response)) return;
+  logger.warn(
+    `[Qwen] Structured WAF challenge detected during personalization ${operation}; stopping without account rotation`,
+    { status: response.status },
+  );
+  throw new WafChallengeError();
 }
 
 async function cancelQwenBrowserStream(
@@ -1779,7 +1841,10 @@ export async function syncQwenRequestPersonalization(
   syncPromise = (async () => {
     await Promise.resolve();
     try {
-      if (isAuthMockEnabled()) {
+      if (
+        isAuthMockEnabled() &&
+        process.env.TEST_PERSONALIZATION_REAL_FLOW !== "true"
+      ) {
         const delay = parseInt(process.env.TEST_PERSONALIZATION_DELAY_MS || "0", 10);
         if (delay > 0) {
           await sleep(delay);
@@ -1891,13 +1956,14 @@ async function syncQwenRequestPersonalizationInternal(
   // Verifica GET apenas se temos um hash válido (skipped on forceSync)
   if (!bypassCache && syncHash && !cachedHash && config.qwen.personalizationVerifyGet) {
     try {
-      const { json: existingJson } =
-        await requestQwenPersonalizationInBrowser(
-          accountId,
-          "GET",
-          "/api/v2/users/user/settings",
-          requestHeaders,
-        );
+      const existingResponse = await requestQwenPersonalizationInBrowser(
+        accountId,
+        "GET",
+        "/api/v2/users/user/settings",
+        requestHeaders,
+      );
+      assertNoWafChallengeResponse(existingResponse, "settings GET");
+      const existingJson = existingResponse.json;
       currentSettings = existingJson?.data ?? null;
       payload = buildQwenSettingsUpdatePayload(currentSettings, instruction);
       const existingInstruction = existingJson?.data?.personalization?.instruction;
@@ -1939,6 +2005,7 @@ async function syncQwenRequestPersonalizationInternal(
         return true;
       }
     } catch (err) {
+      if (err instanceof WafChallengeError) throw err;
       logger.debug("[Qwen] personalization pre-check failed; updating anyway", {
         accountId: cacheKey,
         error: err instanceof Error ? err.message : String(err),
@@ -1950,18 +2017,22 @@ async function syncQwenRequestPersonalizationInternal(
   async function attemptPost(
     headers: Record<string, string>,
   ): Promise<{ raw: string; json: any }> {
-    if (!currentSettings) {
+    // When GET verification is disabled, use the documented safe partial
+    // personalization payload and require the POST response itself to echo the
+    // exact instruction. Do not silently perform a GET that defeats the option.
+    if (!currentSettings && config.qwen.personalizationVerifyGet) {
       try {
-        const { json: settingsJson } =
-          await requestQwenPersonalizationInBrowser(
-            accountId,
-            "GET",
-            "/api/v2/users/user/settings",
-            headers,
-          );
-        currentSettings = settingsJson?.data ?? null;
+        const settingsResponse = await requestQwenPersonalizationInBrowser(
+          accountId,
+          "GET",
+          "/api/v2/users/user/settings",
+          headers,
+        );
+        assertNoWafChallengeResponse(settingsResponse, "settings GET");
+        currentSettings = settingsResponse.json?.data ?? null;
         payload = buildQwenSettingsUpdatePayload(currentSettings, instruction);
       } catch (err) {
+        if (err instanceof WafChallengeError) throw err;
         logger.debug(
           "[Qwen] settings GET before update failed; using safe partial payload",
           {
@@ -1972,13 +2043,15 @@ async function syncQwenRequestPersonalizationInternal(
       }
     }
 
-    return requestQwenPersonalizationInBrowser(
+    const updateResponse = await requestQwenPersonalizationInBrowser(
       accountId,
       "POST",
       "/api/v2/users/user/settings/update",
       headers,
       payload,
     );
+    assertNoWafChallengeResponse(updateResponse, "settings update");
+    return updateResponse;
   }
 
   let raw: string;
@@ -2020,6 +2093,7 @@ async function syncQwenRequestPersonalizationInternal(
       });
       ({ raw, json } = await attemptPost(requestHeaders));
     } catch (retryErr) {
+      if (retryErr instanceof WafChallengeError) throw retryErr;
       // Layer 3: Retry failed → non-fatal, continue without personalization
       console.warn(
         `[Qwen] Personalization retry failed, continuing without it | account=${cacheKey} | error=${(retryErr as Error).message?.substring(0, 150)}`,
