@@ -737,6 +737,17 @@ export async function acquireUpstreamStream(
 			lastError = err;
 		}
 
+		// A circuit-open response is an admission decision, not an account
+		// failure. Return it directly instead of rotating through the pool.
+		if ((lastError as any)?.wafCircuitOpen === true) {
+			return {
+				error: lastError,
+				completionId,
+				allOnCooldown: false,
+				retryAfterMs: (lastError as any).retryAfterMs,
+			};
+		}
+
 		// The request signal is shared by every account attempt. Once the client
 		// disconnects, stop the outer rotation loop as well as inner retries.
 		if (params.requestSignal?.aborted) {
@@ -1331,6 +1342,14 @@ async function tryCreateStreamWithRetry(
 					params.contextModelId ?? params.model,
 					{ accountId: currentAccountId },
 				);
+				// Re-check immediately before the upstream call. The circuit can open
+				// while this attempt waits for a lease or personalization sync; this
+				// synchronous gate prevents that queued request from being admitted.
+				const admissionCircuitFailure = createGlobalWafCircuitFailure(
+					params.completionId,
+				);
+				if (admissionCircuitFailure) throw admissionCircuitFailure.error;
+
 				// Bound the whole acquire with a hard deadline: a silent hang in any
 				// phase (mutex wait, header capture, fetch metadata, internal retries)
 				// fails fast and retryable instead of blocking the request for minutes
@@ -1532,6 +1551,10 @@ async function tryCreateStreamWithRetry(
 			// Release the lease on failure — the stream was never created or
 			// will not be consumed by the caller.
 			accountLease?.release();
+			// Do not rotate or retry while the global WAF circuit is open.
+			if ((err as any)?.wafCircuitOpen === true) {
+				return { success: false, error: err };
+			}
 		}
 
 		attemptsLeft--;
