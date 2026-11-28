@@ -10,7 +10,9 @@ import {
   UpstreamRateLimit,
   InternalError,
   ServiceUnavailable,
+  UpstreamAccessDeniedError,
 } from "../core/errors.ts";
+import { WafChallengeError } from "../services/qwen-errors.ts";
 import { computeDynamicIdleTimeout } from "../services/qwen.ts";
 import { config } from "../core/config.ts";
 
@@ -156,5 +158,24 @@ test("D: chat-lock timeout default covers long generations (>= 2 min)", () => {
   assert.ok(
     config.concurrency.chatLockTimeoutMs <= 300_000,
     "chat-lock timeout must stay bounded",
+  );
+});
+
+// --- Bug E: a confirmed upstream WAF challenge is an access denial, not a
+// transient 502 gateway failure. This prevents compatible clients from
+// treating a terminal upstream challenge as an ordinary retryable outage.
+test("E: WAF challenge classifies as terminal 403 upstream access denial", () => {
+  const classified = classifyError(
+    new WafChallengeError("Qwen returned an anti-bot challenge."),
+  );
+  assert.ok(
+    classified instanceof UpstreamAccessDeniedError,
+    `expected UpstreamAccessDeniedError, got ${classified.constructor.name} (${classified.statusCode})`,
+  );
+  assert.strictEqual(classified.statusCode, 403);
+  assert.strictEqual(classified.code, "upstream_access_denied");
+  assert.ok(
+    !(classified instanceof UpstreamRateLimit),
+    "WAF denial must not be exposed as a retryable rate limit",
   );
 });
