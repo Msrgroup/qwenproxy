@@ -1841,7 +1841,10 @@ export async function syncQwenRequestPersonalization(
   syncPromise = (async () => {
     await Promise.resolve();
     try {
-      if (isAuthMockEnabled()) {
+      if (
+        isAuthMockEnabled() &&
+        process.env.TEST_PERSONALIZATION_REAL_FLOW !== "true"
+      ) {
         const delay = parseInt(process.env.TEST_PERSONALIZATION_DELAY_MS || "0", 10);
         if (delay > 0) {
           await sleep(delay);
