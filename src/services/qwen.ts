@@ -1349,6 +1349,50 @@ async function requestQwenPersonalizationInBrowser(
   return { status: response.status, raw, json };
 }
 
+/**
+ * Qwen may report a WAF challenge as a structured JSON error instead of an
+ * HTML challenge page. Keep that terminal classification at the transport
+ * boundary so callers never mistake it for a generic personalization failure
+ * and rotate accounts in response to an explicit access denial.
+ */
+function isWafChallengeResponse(response: {
+  status: number;
+  raw: string;
+  json: any;
+}): boolean {
+  if (looksLikeAntiBotChallengeText(response.raw)) return true;
+
+  const codes = [
+    response.json?.code,
+    response.json?.error_code,
+    response.json?.errorCode,
+    response.json?.data?.code,
+    response.json?.data?.error_code,
+    response.json?.data?.errorCode,
+    response.json?.error?.code,
+    response.json?.error?.type,
+    response.json?.data?.error?.code,
+  ];
+  return codes.some(
+    (value) =>
+      typeof value === "string" &&
+      ["waf_challenge", "wafchallenge", "fail_sys_user_validate", "rgv587_error", "anti_bot_challenge"]
+        .includes(value.trim().toLowerCase()),
+  );
+}
+
+function assertNoWafChallengeResponse(
+  response: { status: number; raw: string; json: any },
+  operation: "settings GET" | "settings update",
+): void {
+  if (!isWafChallengeResponse(response)) return;
+  logger.warn(
+    `[Qwen] Structured WAF challenge detected during personalization ${operation}; stopping without account rotation`,
+    { status: response.status },
+  );
+  throw new WafChallengeError();
+}
+
 async function cancelQwenBrowserStream(
   accountId: string,
   requestId: string,
@@ -1891,13 +1935,14 @@ async function syncQwenRequestPersonalizationInternal(
   // Verifica GET apenas se temos um hash válido (skipped on forceSync)
   if (!bypassCache && syncHash && !cachedHash && config.qwen.personalizationVerifyGet) {
     try {
-      const { json: existingJson } =
-        await requestQwenPersonalizationInBrowser(
-          accountId,
-          "GET",
-          "/api/v2/users/user/settings",
-          requestHeaders,
-        );
+      const existingResponse = await requestQwenPersonalizationInBrowser(
+        accountId,
+        "GET",
+        "/api/v2/users/user/settings",
+        requestHeaders,
+      );
+      assertNoWafChallengeResponse(existingResponse, "settings GET");
+      const existingJson = existingResponse.json;
       currentSettings = existingJson?.data ?? null;
       payload = buildQwenSettingsUpdatePayload(currentSettings, instruction);
       const existingInstruction = existingJson?.data?.personalization?.instruction;
@@ -1939,6 +1984,7 @@ async function syncQwenRequestPersonalizationInternal(
         return true;
       }
     } catch (err) {
+      if (err instanceof WafChallengeError) throw err;
       logger.debug("[Qwen] personalization pre-check failed; updating anyway", {
         accountId: cacheKey,
         error: err instanceof Error ? err.message : String(err),
@@ -1952,16 +1998,17 @@ async function syncQwenRequestPersonalizationInternal(
   ): Promise<{ raw: string; json: any }> {
     if (!currentSettings) {
       try {
-        const { json: settingsJson } =
-          await requestQwenPersonalizationInBrowser(
-            accountId,
-            "GET",
-            "/api/v2/users/user/settings",
-            headers,
-          );
-        currentSettings = settingsJson?.data ?? null;
+        const settingsResponse = await requestQwenPersonalizationInBrowser(
+          accountId,
+          "GET",
+          "/api/v2/users/user/settings",
+          headers,
+        );
+        assertNoWafChallengeResponse(settingsResponse, "settings GET");
+        currentSettings = settingsResponse.json?.data ?? null;
         payload = buildQwenSettingsUpdatePayload(currentSettings, instruction);
       } catch (err) {
+        if (err instanceof WafChallengeError) throw err;
         logger.debug(
           "[Qwen] settings GET before update failed; using safe partial payload",
           {
@@ -1972,13 +2019,15 @@ async function syncQwenRequestPersonalizationInternal(
       }
     }
 
-    return requestQwenPersonalizationInBrowser(
+    const updateResponse = await requestQwenPersonalizationInBrowser(
       accountId,
       "POST",
       "/api/v2/users/user/settings/update",
       headers,
       payload,
     );
+    assertNoWafChallengeResponse(updateResponse, "settings update");
+    return updateResponse;
   }
 
   let raw: string;
@@ -2020,6 +2069,7 @@ async function syncQwenRequestPersonalizationInternal(
       });
       ({ raw, json } = await attemptPost(requestHeaders));
     } catch (retryErr) {
+      if (retryErr instanceof WafChallengeError) throw retryErr;
       // Layer 3: Retry failed → non-fatal, continue without personalization
       console.warn(
         `[Qwen] Personalization retry failed, continuing without it | account=${cacheKey} | error=${(retryErr as Error).message?.substring(0, 150)}`,
