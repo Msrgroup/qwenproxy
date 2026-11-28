@@ -12,7 +12,11 @@ import {
   ServiceUnavailable,
   UpstreamAccessDeniedError,
 } from "../core/errors.ts";
-import { WafChallengeError } from "../services/qwen-errors.ts";
+import {
+  WafChallengeError,
+  QwenUpstreamError,
+  RetryableQwenStreamError,
+} from "../services/qwen-errors.ts";
 import { computeDynamicIdleTimeout } from "../services/qwen.ts";
 import { config } from "../core/config.ts";
 
@@ -178,4 +182,29 @@ test("E: WAF challenge classifies as terminal 403 upstream access denial", () =>
     !(classified instanceof UpstreamRateLimit),
     "WAF denial must not be exposed as a retryable rate limit",
   );
+});
+
+
+test("E: WAF upstreamCode maps completion and retryable error shapes to terminal 403", () => {
+  const completionChallenge = new QwenUpstreamError(
+    "Qwen returned an anti-bot challenge instead of an SSE response.",
+    "waf_challenge",
+    502,
+  );
+  const retryableChallenge = new RetryableQwenStreamError(
+    "Qwen CAPTCHA challenge",
+    0,
+  );
+  retryableChallenge.upstreamCode = "waf_challenge";
+
+  for (const error of [completionChallenge, retryableChallenge]) {
+    const classified = classifyError(error);
+    assert.ok(
+      classified instanceof UpstreamAccessDeniedError,
+      `expected terminal access denial, got ${classified.constructor.name} (${classified.statusCode})`,
+    );
+    assert.strictEqual(classified.statusCode, 403);
+    assert.strictEqual(classified.code, "upstream_access_denied");
+    assert.ok(!(classified instanceof UpstreamRateLimit));
+  }
 });
