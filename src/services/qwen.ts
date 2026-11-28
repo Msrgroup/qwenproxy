@@ -3582,6 +3582,18 @@ async function createQwenStreamInternal(
         : await readResponsePreview(response);
       const antiBotChallenge = isWafChallengeResponse(errText);
 
+      // A WAF denial can arrive with an HTTP 502/503/504 status as well as
+      // 403/HTML. Classify the challenge before generic availability handling
+      // so an explicit access denial is never retried as a transport failure.
+      if (antiBotChallenge) {
+        logger.warn("[Qwen] Completion returned an upstream WAF challenge; stopping without automated recovery.", {
+          accountId: accountId ?? "global",
+          chatId: chatSessionId ?? "new",
+          status: response.status,
+        });
+        throw withCreatedChatMetadata(new WafChallengeError());
+      }
+
       // Handle 502/503/504 as retryable upstream unavailability
       if (
         response.status === 502 ||
