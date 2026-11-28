@@ -48,7 +48,14 @@ function recordKeepAliveFailure(accountId: string): number {
     nextAttemptAt: 0,
   };
   state.failures += 1;
-  const backoffMs = computeSessionKeeperBackoffMs(state.failures);
+  // The keeper only runs once per configured interval. A 2s/4s/8s
+  // backoff expires long before the next cycle (normally 3 minutes), so the
+  // same timed-out page.goto is retried on every cycle. Keep the retry window
+  // just beyond one full cycle to actually skip the next pass.
+  const backoffMs = Math.max(
+    computeSessionKeeperBackoffMs(state.failures),
+    config.sessionKeeper.intervalMs + 1_000,
+  );
   state.nextAttemptAt = Date.now() + backoffMs;
   keepAliveRetries.set(accountId, state);
   return backoffMs;
