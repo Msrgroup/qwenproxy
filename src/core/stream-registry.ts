@@ -72,16 +72,10 @@ export function transferStream(
   });
   metrics.gauge("streams.active", activeStreams.size);
 
-  // Both identities can lose their final registered stream during a transfer:
-  // the source account loses the moved entry, and the destination's previous
-  // account loses the entry it replaced. Notify both; the drain check makes
-  // same-account notifications harmless and avoids duplicate callbacks.
-  const affectedAccounts = new Set([
-    source.accountId,
-    ...(previousTarget ? [previousTarget.accountId] : []),
-  ]);
-  for (const accountId of affectedAccounts) {
-    notifyAccountStreamsDrained(accountId);
+  // The moved source stream remains active under its new key. Only the
+  // destination's previous account can lose its final registered stream.
+  if (previousTarget && previousTarget.accountId !== source.accountId) {
+    notifyAccountStreamsDrained(previousTarget.accountId);
   }
   return true;
 }
