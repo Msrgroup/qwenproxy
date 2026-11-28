@@ -2014,7 +2014,10 @@ async function syncQwenRequestPersonalizationInternal(
   async function attemptPost(
     headers: Record<string, string>,
   ): Promise<{ raw: string; json: any }> {
-    if (!currentSettings) {
+    // When GET verification is disabled, use the documented safe partial
+    // personalization payload and require the POST response itself to echo the
+    // exact instruction. Do not silently perform a GET that defeats the option.
+    if (!currentSettings && config.qwen.personalizationVerifyGet) {
       try {
         const settingsResponse = await requestQwenPersonalizationInBrowser(
           accountId,
