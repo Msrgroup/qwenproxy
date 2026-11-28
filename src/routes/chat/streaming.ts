@@ -45,6 +45,7 @@ import {
   markStreamEmitted,
   registerStream,
   removeStream,
+  transferStream,
   updateStreamSessionId,
   updateStreamTargetResponseId,
 } from "../../core/stream-registry.ts";
@@ -1766,13 +1767,8 @@ export async function processStreamingResponse(
         pendingParentId = null;
         upstreamDone = false;
 
-        const newEntry = getStream(newStreamResult.completionId);
-        removeStream(newStreamResult.completionId);
-        if (newEntry) {
-          registerStream(completionId, {
-            ...newEntry,
-            targetResponseId: "",
-          });
+        if (!transferStream(newStreamResult.completionId, completionId, "")) {
+          throw new Error("Failed to transfer recovered stream registry entry");
         }
 
         const switched =
@@ -2464,13 +2460,8 @@ export async function processStreamingResponse(
 
           // Transfer the retry's stream registry entry to the original
           // completionId so abort/stop target the active upstream stream.
-          const retryEntry = getStream(newStreamResult.completionId);
-          removeStream(newStreamResult.completionId);
-          if (retryEntry) {
-            registerStream(completionId, {
-              ...retryEntry,
-              targetResponseId: "",
-            });
+          if (!transferStream(newStreamResult.completionId, completionId, "")) {
+            throw new Error("Failed to transfer auto-retry stream registry entry");
           }
 
           // Reset to a fresh tool-call parser so malformed detection re-evaluates
