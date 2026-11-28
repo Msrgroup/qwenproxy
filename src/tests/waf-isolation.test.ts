@@ -250,6 +250,7 @@ test("stream transfer drains the source account when the destination key is empt
   const destinationAccountId = "waf-stream-transfer-destination-only";
   const sourceKey = "waf-stream-transfer-source-only-key";
   const destinationKey = "waf-stream-transfer-empty-target-key";
+  const destinationOtherKey = "waf-stream-transfer-destination-other-key";
   let sourceAccountReset = false;
   let destinationAccountReset = false;
 
@@ -261,6 +262,7 @@ test("stream transfer drains the source account when the destination key is empt
     headers: {},
   });
   registerStream(sourceKey, entry(sourceAccountId));
+  registerStream(destinationOtherKey, entry(destinationAccountId));
   runWhenAccountStreamsDrained(sourceAccountId, () => {
     sourceAccountReset = true;
   });
@@ -272,9 +274,11 @@ test("stream transfer drains the source account when the destination key is empt
   assert.equal(sourceAccountReset, true);
   assert.equal(destinationAccountReset, false);
   assert.equal(hasActiveStreamsForAccount(sourceAccountId), false);
-  assert.equal(hasActiveStreamsForAccount(destinationAccountId), false);
+  assert.equal(hasActiveStreamsForAccount(destinationAccountId), true);
   assert.equal(getStream(destinationKey)?.accountId, sourceAccountId);
 
   removeStream(destinationKey);
+  assert.equal(destinationAccountReset, false);
+  removeStream(destinationOtherKey);
   assert.equal(destinationAccountReset, true);
 });
