@@ -29,33 +29,23 @@ function errorForStatus(
   message: string,
 ): QwenProxyError {
   switch (status) {
-    case 400:
-      return new ValidationError(message);
-    case 401:
-      return new AuthError(message);
-    case 403:
-      return new ForbiddenError(message);
-    case 404:
-      return new NotFoundError(message);
-    case 429:
-      return new UpstreamRateLimit(message);
-    case 499:
-      return new ClientAbortedError(message);
-    case 500:
-      return new InternalError(message);
-    case 502:
-      return new UpstreamError(message);
-    case 503:
-      return new ServiceUnavailable(message);
-    case 504:
-      return new UpstreamTimeout(message);
+    case 400: return new ValidationError(message);
+    case 401: return new AuthError(message);
+    case 403: return new ForbiddenError(message);
+    case 404: return new NotFoundError(message);
+    case 429: return new UpstreamRateLimit(message);
+    case 499: return new ClientAbortedError(message);
+    case 500: return new InternalError(message);
+    case 502: return new UpstreamError(message);
+    case 503: return new ServiceUnavailable(message);
+    case 504: return new UpstreamTimeout(message);
   }
 }
 
 /**
  * Sends a standardized OpenAI-compatible error response.
- * Handles QwenProxyError directly, checks upstreamStatus hints on plain errors,
- * and falls back to the error classifier.
+ * Confirmed terminal classifications take precedence over generic status hints,
+ * including when the original upstream error is itself a QwenProxyError.
  */
 export function sendOpenAIError(
   c: Context,
@@ -64,32 +54,27 @@ export function sendOpenAIError(
 ): Response {
   let qwenProxyErr: QwenProxyError;
 
-  if (err instanceof QwenProxyError) {
+  // Classify first: QwenUpstreamError is also a QwenProxyError (502), but a
+  // typed WAF code on it is more specific and must remain a terminal 403.
+  const classified = classifyError(err);
+  if (classified instanceof UpstreamAccessDeniedError) {
+    qwenProxyErr = classified;
+  } else if (err instanceof QwenProxyError) {
     qwenProxyErr = err;
   } else {
-    // A typed WAF challenge is terminal even when the upstream wrapper also
-    // carries a generic transport hint such as upstreamStatus=502. Classify
-    // this security-sensitive condition before honoring that less-specific
-    // status hint, otherwise clients see a retryable-looking 502 instead of
-    // the intended 403 access denial.
-    const classified = classifyError(err);
-    if (classified instanceof UpstreamAccessDeniedError) {
-      qwenProxyErr = classified;
+    const hint = (err as Record<string, unknown>)?.upstreamStatus;
+    if (typeof hint === "number" && isValidStatus(hint)) {
+      qwenProxyErr = errorForStatus(
+        hint,
+        err instanceof Error ? err.message : String(err),
+      );
+    } else if (fallbackStatus) {
+      qwenProxyErr = errorForStatus(
+        fallbackStatus,
+        err instanceof Error ? err.message : String(err),
+      );
     } else {
-      const hint = (err as Record<string, unknown>)?.upstreamStatus;
-      if (typeof hint === "number" && isValidStatus(hint)) {
-        qwenProxyErr = errorForStatus(
-          hint,
-          err instanceof Error ? err.message : String(err),
-        );
-      } else if (fallbackStatus) {
-        qwenProxyErr = errorForStatus(
-          fallbackStatus,
-          err instanceof Error ? err.message : String(err),
-        );
-      } else {
-        qwenProxyErr = classified;
-      }
+      qwenProxyErr = classified;
     }
   }
 
