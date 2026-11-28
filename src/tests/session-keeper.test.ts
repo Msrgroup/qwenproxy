@@ -186,6 +186,8 @@ test("keep-alive backs off per account after a real failure", async () => {
   resetAccountConcurrencyForTests();
   stopSessionKeeper();
   resetSessionKeeperRetryStateForTests();
+  const originalInterval = config.sessionKeeper.intervalMs;
+  config.sessionKeeper.intervalMs = 60_000;
   const accountId = "keeper-backoff";
   registerPlaywrightAccountForTests(
     accountId,
@@ -200,8 +202,8 @@ test("keep-alive backs off per account after a real failure", async () => {
     );
     assert.equal(firstFailures.length, 1);
     assert.ok(
-      firstFailures[0].includes("retry in 2s"),
-      `first failure must schedule a 2s retry, got: ${firstFailures[0]}`,
+      firstFailures[0].includes("retry in 61s"),
+      `failure must back off beyond one full keeper cycle, got: ${firstFailures[0]}`,
     );
     assert.equal(isSessionKeeperAccountBackedOff(accountId), true);
 
@@ -214,6 +216,7 @@ test("keep-alive backs off per account after a real failure", async () => {
   } finally {
     captured.restore();
     resetSessionKeeperRetryStateForTests();
+    config.sessionKeeper.intervalMs = originalInterval;
     await closePlaywrightForAccount(accountId).catch(() => {});
   }
 });
