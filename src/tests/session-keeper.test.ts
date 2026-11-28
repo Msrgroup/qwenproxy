@@ -187,7 +187,9 @@ test("keep-alive backs off per account after a real failure", async () => {
   stopSessionKeeper();
   resetSessionKeeperRetryStateForTests();
   const originalInterval = config.sessionKeeper.intervalMs;
+  const originalIdleTtl = config.playwright.idleContextTtlMs;
   config.sessionKeeper.intervalMs = 60_000;
+  config.playwright.idleContextTtlMs = 0;
   const accountId = "keeper-backoff";
   registerPlaywrightAccountForTests(
     accountId,
@@ -206,9 +208,12 @@ test("keep-alive backs off per account after a real failure", async () => {
       `failure must back off beyond one full keeper cycle, got: ${firstFailures[0]}`,
     );
     assert.equal(isSessionKeeperAccountBackedOff(accountId), true);
+    assert.equal(isPlaywrightInitialized(accountId), true);
 
-    // The next cycle must skip the backed-off account instead of hammering it.
+    // Keep the test context alive so this proves the backoff skipped it,
+    // rather than the idle sweeper removing it.
     await runSessionKeeperOnceForTesting();
+    assert.equal(isPlaywrightInitialized(accountId), true);
     assert.equal(
       captured.warns.filter((w) => w.includes("Keep-alive failed")).length,
       1,
@@ -217,6 +222,7 @@ test("keep-alive backs off per account after a real failure", async () => {
     captured.restore();
     resetSessionKeeperRetryStateForTests();
     config.sessionKeeper.intervalMs = originalInterval;
+    config.playwright.idleContextTtlMs = originalIdleTtl;
     await closePlaywrightForAccount(accountId).catch(() => {});
   }
 });
