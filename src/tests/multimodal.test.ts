@@ -252,7 +252,7 @@ test("processImagesForQwen preserves audio attachment metadata for Qwen", async 
     if (url === remoteUrl) {
       return new Response(audioBuffer, {
         status: 200,
-        headers: { "Content-Type": "audio/mpeg" },
+        headers: { "Content-Type": "audio/ogg" },
       });
     }
     if (url.includes("/api/v2/files/getstsToken")) {
@@ -268,7 +268,7 @@ test("processImagesForQwen preserves audio attachment metadata for Qwen", async 
             access_key_secret: "sk",
             security_token: "token",
             file_url: "https://oss.example/voice-note.oga?signature=secret",
-            file_path: "uploads/voice-note.mp3",
+            file_path: "uploads/voice-note.oga",
             file_id: "audio-file-123",
             bucketname: "bucket",
             region: "oss-region",
