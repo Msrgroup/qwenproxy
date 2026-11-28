@@ -1389,7 +1389,7 @@ async function requestQwenPersonalizationInBrowser(
  * boundary so callers never mistake it for a generic personalization failure
  * and rotate accounts in response to an explicit access denial.
  */
-function isWafChallengeResponse(response: {
+function isStructuredPersonalizationWafResponse(response: {
   status: number;
   raw: string;
   json: any;
@@ -1403,7 +1403,7 @@ function assertNoWafChallengeResponse(
   response: { status: number; raw: string; json: any },
   operation: "settings GET" | "settings update",
 ): void {
-  if (!isWafChallengeResponse(response)) return;
+  if (!isStructuredPersonalizationWafResponse(response)) return;
   logger.warn(
     `[Qwen] Structured WAF challenge detected during personalization ${operation}; stopping without account rotation`,
     { status: response.status },
