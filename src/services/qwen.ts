@@ -980,21 +980,44 @@ interface BrowserTextResponse {
   raw: string;
 }
 
+function hasStructuredWafChallengeCode(value: any): boolean {
+  const codes = [
+    value?.code,
+    value?.error_code,
+    value?.errorCode,
+    value?.data?.code,
+    value?.data?.error_code,
+    value?.data?.errorCode,
+    value?.error?.code,
+    value?.error?.type,
+    value?.data?.error?.code,
+  ];
+  return codes.some(
+    (code) =>
+      typeof code === "string" &&
+      ["waf_challenge", "wafchallenge", "fail_sys_user_validate", "rgv587_error", "anti_bot_challenge"]
+        .includes(code.trim().toLowerCase()),
+  );
+}
+
 export function isBrowserUnauthorizedPayload(status: number, contentType: string, raw: string): boolean {
-  if (status === 401) return true;
-  if (!raw) return false;
+  if (!raw) return status === 401;
   const ct = (contentType || "").toLowerCase();
   if (ct && !ct.includes("json") && !raw.trimStart().startsWith("{")) {
-    return false;
+    return status === 401;
   }
   try {
     const parsed = JSON.parse(raw);
-    if (!parsed || parsed.success !== false) return false;
+    // A structured WAF denial is not an expired session. Refreshing and
+    // replaying it only repeats a request that Qwen has explicitly blocked.
+    if (hasStructuredWafChallengeCode(parsed)) return false;
+    if (!parsed || parsed.success !== false) return status === 401;
     const code = String(parsed.data?.code || parsed.code || "").toLowerCase();
     const details = String(
       parsed.data?.details || parsed.details || parsed.message || "",
     ).toLowerCase();
     return (
+      status === 401 ||
       code === "unauthorized" ||
       code === "unauthenticated" ||
       details.includes("token has expired") ||
@@ -1004,7 +1027,7 @@ export function isBrowserUnauthorizedPayload(status: number, contentType: string
       details.includes("401")
     );
   } catch {
-    return false;
+    return status === 401;
   }
 }
 
@@ -1096,7 +1119,6 @@ export async function requestQwenTextInBrowser(
 
           let needsRefresh = response.status === 401;
           if (
-            !needsRefresh &&
             raw &&
             (!contentType ||
               contentType.toLowerCase().includes("json") ||
@@ -1104,12 +1126,24 @@ export async function requestQwenTextInBrowser(
           ) {
             try {
               const j = JSON.parse(raw);
-              if (j && j.success === false) {
-                const code = String(j.data?.code || j.code || "").toLowerCase();
+              const code = String(
+                j?.data?.code || j?.code || j?.error?.code || "",
+              ).toLowerCase();
+              const isWafChallenge = [
+                "waf_challenge",
+                "wafchallenge",
+                "fail_sys_user_validate",
+                "rgv587_error",
+                "anti_bot_challenge",
+              ].includes(code);
+              if (isWafChallenge) {
+                needsRefresh = false;
+              } else if (j && j.success === false) {
                 const details = String(
                   j.data?.details || j.details || j.message || "",
                 ).toLowerCase();
                 needsRefresh =
+                  response.status === 401 ||
                   code === "unauthorized" ||
                   code === "unauthenticated" ||
                   details.includes("token has expired") ||
@@ -1362,23 +1396,7 @@ function isWafChallengeResponse(response: {
 }): boolean {
   if (looksLikeAntiBotChallengeText(response.raw)) return true;
 
-  const codes = [
-    response.json?.code,
-    response.json?.error_code,
-    response.json?.errorCode,
-    response.json?.data?.code,
-    response.json?.data?.error_code,
-    response.json?.data?.errorCode,
-    response.json?.error?.code,
-    response.json?.error?.type,
-    response.json?.data?.error?.code,
-  ];
-  return codes.some(
-    (value) =>
-      typeof value === "string" &&
-      ["waf_challenge", "wafchallenge", "fail_sys_user_validate", "rgv587_error", "anti_bot_challenge"]
-        .includes(value.trim().toLowerCase()),
-  );
+  return hasStructuredWafChallengeCode(response.json);
 }
 
 function assertNoWafChallengeResponse(
