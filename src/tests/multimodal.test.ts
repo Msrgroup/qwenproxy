@@ -243,7 +243,7 @@ test("processImagesForQwen re-uploads remote HTTP files to Qwen OSS", async () =
 
 test("processImagesForQwen preserves audio attachment metadata for Qwen", async () => {
   const originalFetch = globalThis.fetch;
-  const remoteUrl = "https://example.com/audio/voice-note.mp3";
+  const remoteUrl = "https://example.com/audio/voice-note.oga";
   const audioBuffer = Buffer.from("mock-audio");
   let stsFileType = "";
 
@@ -258,7 +258,7 @@ test("processImagesForQwen preserves audio attachment metadata for Qwen", async 
     if (url.includes("/api/v2/files/getstsToken")) {
       const body = JSON.parse(String(init?.body || "{}"));
       stsFileType = body.filetype;
-      assert.strictEqual(body.filename, "voice-note.mp3");
+      assert.strictEqual(body.filename, "voice-note.oga");
       return new Response(
         JSON.stringify({
           success: true,
@@ -267,7 +267,7 @@ test("processImagesForQwen preserves audio attachment metadata for Qwen", async 
             access_key_id: "ak",
             access_key_secret: "sk",
             security_token: "token",
-            file_url: "https://oss.example/voice-note.mp3?signature=secret",
+            file_url: "https://oss.example/voice-note.oga?signature=secret",
             file_path: "uploads/voice-note.mp3",
             file_id: "audio-file-123",
             bucketname: "bucket",
@@ -298,9 +298,9 @@ test("processImagesForQwen preserves audio attachment metadata for Qwen", async 
     assert.strictEqual(result.files[0].type, "audio");
     assert.strictEqual(result.files[0].showType, "audio");
     assert.strictEqual(result.files[0].file_class, "audio");
-    assert.strictEqual(result.files[0].file_type, "audio/mpeg");
+    assert.strictEqual(result.files[0].file_type, "audio/ogg");
     assert.strictEqual(result.files[0].id, "audio-file-123");
-    assert.strictEqual(result.files[0].url, "https://oss.example/voice-note.mp3");
+    assert.strictEqual(result.files[0].url, "https://oss.example/voice-note.oga");
   } finally {
     globalThis.fetch = originalFetch;
   }
