@@ -60,7 +60,6 @@ import { loadAccounts, type QwenAccount } from "../core/accounts.ts";
 // only depends on config/logger, so playwright -> account-concurrency stays
 // acyclic, while the reverse direction would drag the browser layer into core.
 import { hasActiveAccountLease } from "../core/account-concurrency.ts";
-import { runWhenAccountStreamsDrained } from "../core/stream-registry.ts";
 import { config } from "../core/config.ts";
 import { maskEmail, logger } from "../core/logger.ts";
 import { Mutex } from "../core/mutex.ts";
@@ -79,9 +78,7 @@ import {
   type FingerprintProfile,
 } from "./fingerprint.ts";
 import { subtlePageActivity } from "./human-behavior.ts";
-import { solveVisibleCaptcha } from "./captcha-solver.ts";
 import { qwenOrigin, qwenUrl } from "./qwen-url.ts";
-import { setWafContextResetListener } from "../core/waf-isolation.ts";
 import {
   getQwenBxVersion,
   getQwenWebVersion,
@@ -604,16 +601,8 @@ const CHAT_INPUT_ACTION_TIMEOUT_MS = 10_000;
  */
 async function clearVisibleChallenge(page: Page): Promise<void> {
   if (page.isClosed()) return;
-  // 1. Solve a slider/jigsaw challenge if present (Baxia NC or Aliyun WAF)
-  if (config.captcha.enabled) {
-    await solveVisibleCaptcha(page, {
-      waitForMs: 0,
-      maxAttempts: config.captcha.maxAttempts,
-      retryDelayMs: config.captcha.retryDelayMs,
-      settleMs: config.captcha.settleMs,
-      sliderTimeoutMs: config.captcha.sliderTimeoutMs,
-    }).catch(() => false);
-  }
+  // Do not automatically solve or bypass upstream CAPTCHA/WAF challenges.
+  // Leave them visible for manual completion through the supported UI.
 
   // 2. Dismiss any overlay modals (Welcome to Qwen, Terms/Consent, Whats New, etc.)
   // that can block the chat textarea or send button
@@ -3039,17 +3028,8 @@ async function loginViaUi(
       return { success: true };
     }
 
-    // A WAF jigsaw can render before the form is usable. Clear it first so the
-    // email/password fields are not covered and the submit is not rejected.
-    if (config.captcha.enabled) {
-      await solveVisibleCaptcha(page, {
-        waitForMs: 1_500,
-        maxAttempts: config.captcha.maxAttempts,
-        retryDelayMs: config.captcha.retryDelayMs,
-        settleMs: config.captcha.settleMs,
-        sliderTimeoutMs: config.captcha.sliderTimeoutMs,
-      }).catch(() => false);
-    }
+    // CAPTCHA/WAF challenges are not solved automatically. If one blocks
+    // login, surface it for manual completion through the supported UI.
 
     // Wait for email input
     const emailSelector = [
@@ -3268,15 +3248,8 @@ async function loginViaUi(
     while (Date.now() < postSubmitDeadline) {
       if (page.isClosed()) break;
 
-      // If a slider/jigsaw challenge appeared after submit, solve it automatically
-      if (config.captcha.enabled) {
-        await solveVisibleCaptcha(page, {
-          waitForMs: 1500,
-          maxAttempts: config.captcha.maxAttempts,
-          retryDelayMs: config.captcha.retryDelayMs,
-          sliderTimeoutMs: config.captcha.sliderTimeoutMs,
-        }).catch(() => {});
-      }
+      // Do not automatically solve CAPTCHA/WAF challenges after login.
+      // Continue observing the page and surface the upstream verification state.
 
       // Check for UI error elements in DOM (Ant Design errors, alerts, toasts)
       const errorSelector = [
@@ -5265,34 +5238,6 @@ export async function closePlaywrightForAccount(
     release();
   }
 }
-
-// WAF hard-block contingency: after the fingerprint seed rotates, close this
-// account's context so the next use re-initializes with the fresh device
-// identity (cookies/storage persist in the profile dir). Fire-and-forget — the
-// quarantine is already applied; a failed close must not abort it.
-const pendingWafContextResets = new Set<string>();
-setWafContextResetListener((accountId: string) => {
-  if (pendingWafContextResets.has(accountId)) return;
-  pendingWafContextResets.add(accountId);
-  const deferred = runWhenAccountStreamsDrained(accountId, () => {
-    pendingWafContextResets.delete(accountId);
-    if (!accountPages.has(accountId)) return;
-    void closePlaywrightForAccount(accountId).catch((error: unknown) => {
-      console.warn(
-        `[Playwright] WAF context reset failed for ${accountId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    });
-  });
-  if (deferred) {
-    logger.warn(
-      `[Playwright] Deferring WAF context reset for ${accountId} until active streams drain`,
-    );
-  } else {
-    pendingWafContextResets.delete(accountId);
-  }
-});
 
 export async function closeAllPlaywright(): Promise<void> {
   closingAllPlaywright = true;
