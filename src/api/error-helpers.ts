@@ -12,6 +12,7 @@ import {
   InternalError,
   ClientAbortedError,
   ServiceUnavailable,
+  UpstreamAccessDeniedError,
 } from "../core/errors.js";
 import { classifyError } from "./error-classifier.js";
 
@@ -66,19 +67,29 @@ export function sendOpenAIError(
   if (err instanceof QwenProxyError) {
     qwenProxyErr = err;
   } else {
-    const hint = (err as Record<string, unknown>)?.upstreamStatus;
-    if (typeof hint === "number" && isValidStatus(hint)) {
-      qwenProxyErr = errorForStatus(
-        hint,
-        err instanceof Error ? err.message : String(err),
-      );
-    } else if (fallbackStatus) {
-      qwenProxyErr = errorForStatus(
-        fallbackStatus,
-        err instanceof Error ? err.message : String(err),
-      );
+    // A typed WAF challenge is terminal even when the upstream wrapper also
+    // carries a generic transport hint such as upstreamStatus=502. Classify
+    // this security-sensitive condition before honoring that less-specific
+    // status hint, otherwise clients see a retryable-looking 502 instead of
+    // the intended 403 access denial.
+    const classified = classifyError(err);
+    if (classified instanceof UpstreamAccessDeniedError) {
+      qwenProxyErr = classified;
     } else {
-      qwenProxyErr = classifyError(err);
+      const hint = (err as Record<string, unknown>)?.upstreamStatus;
+      if (typeof hint === "number" && isValidStatus(hint)) {
+        qwenProxyErr = errorForStatus(
+          hint,
+          err instanceof Error ? err.message : String(err),
+        );
+      } else if (fallbackStatus) {
+        qwenProxyErr = errorForStatus(
+          fallbackStatus,
+          err instanceof Error ? err.message : String(err),
+        );
+      } else {
+        qwenProxyErr = classified;
+      }
     }
   }
 
