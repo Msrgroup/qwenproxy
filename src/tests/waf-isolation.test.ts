@@ -169,10 +169,12 @@ test("WAF context reset callback waits until every active stream for the account
   assert.equal(secondController.signal.aborted, false);
 });
 
-test("WAF during personalization is classified as anti-bot, not generic personalization failure", () => {
+test("WAF during personalization fails closed without retrying or rotating accounts", () => {
   const action = classifyRetryAction(new WafChallengeError());
-  assert.equal(action.retryable, true);
+  assert.equal(action.retryable, false);
   assert.equal(action.switchAccount, false);
+  assert.equal(action.forceNewChat, false);
+  assert.equal(action.retryAfterMs, 0);
   assert.equal(action.reason, "anti_bot");
 });
 
