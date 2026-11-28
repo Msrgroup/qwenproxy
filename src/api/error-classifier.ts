@@ -19,6 +19,7 @@ import {
   QwenSessionExpiredError,
   getQwenErrorCode,
 } from "../services/qwen.js";
+import { WafChallengeError } from "../services/qwen-errors.js";
 
 /**
  * Classifies unknown errors into standard QwenProxyError hierarchy.
