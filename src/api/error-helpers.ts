@@ -12,6 +12,7 @@ import {
   InternalError,
   ClientAbortedError,
   ServiceUnavailable,
+  UpstreamAccessDeniedError,
 } from "../core/errors.js";
 import { classifyError } from "./error-classifier.js";
 
@@ -28,33 +29,23 @@ function errorForStatus(
   message: string,
 ): QwenProxyError {
   switch (status) {
-    case 400:
-      return new ValidationError(message);
-    case 401:
-      return new AuthError(message);
-    case 403:
-      return new ForbiddenError(message);
-    case 404:
-      return new NotFoundError(message);
-    case 429:
-      return new UpstreamRateLimit(message);
-    case 499:
-      return new ClientAbortedError(message);
-    case 500:
-      return new InternalError(message);
-    case 502:
-      return new UpstreamError(message);
-    case 503:
-      return new ServiceUnavailable(message);
-    case 504:
-      return new UpstreamTimeout(message);
+    case 400: return new ValidationError(message);
+    case 401: return new AuthError(message);
+    case 403: return new ForbiddenError(message);
+    case 404: return new NotFoundError(message);
+    case 429: return new UpstreamRateLimit(message);
+    case 499: return new ClientAbortedError(message);
+    case 500: return new InternalError(message);
+    case 502: return new UpstreamError(message);
+    case 503: return new ServiceUnavailable(message);
+    case 504: return new UpstreamTimeout(message);
   }
 }
 
 /**
  * Sends a standardized OpenAI-compatible error response.
- * Handles QwenProxyError directly, checks upstreamStatus hints on plain errors,
- * and falls back to the error classifier.
+ * Confirmed terminal classifications take precedence over generic status hints,
+ * including when the original upstream error is itself a QwenProxyError.
  */
 export function sendOpenAIError(
   c: Context,
@@ -63,7 +54,12 @@ export function sendOpenAIError(
 ): Response {
   let qwenProxyErr: QwenProxyError;
 
-  if (err instanceof QwenProxyError) {
+  // Classify first: QwenUpstreamError is also a QwenProxyError (502), but a
+  // typed WAF code on it is more specific and must remain a terminal 403.
+  const classified = classifyError(err);
+  if (classified instanceof UpstreamAccessDeniedError) {
+    qwenProxyErr = classified;
+  } else if (err instanceof QwenProxyError) {
     qwenProxyErr = err;
   } else {
     const hint = (err as Record<string, unknown>)?.upstreamStatus;
@@ -78,7 +74,7 @@ export function sendOpenAIError(
         err instanceof Error ? err.message : String(err),
       );
     } else {
-      qwenProxyErr = classifyError(err);
+      qwenProxyErr = classified;
     }
   }
 

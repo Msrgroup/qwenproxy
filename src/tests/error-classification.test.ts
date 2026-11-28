@@ -5,13 +5,14 @@ import assert from "node:assert";
 process.env.TEST_MOCK_QWEN_AUTH = "true";
 
 import { classifyError } from "../api/error-classifier.ts";
+import { sendOpenAIError } from "../api/error-helpers.ts";
 import {
   ClientAbortedError,
   UpstreamRateLimit,
   InternalError,
   ServiceUnavailable,
   UpstreamAccessDeniedError,
-} from "../core/errors.ts";
+} from "../core/errors.js";
 import {
   WafChallengeError,
   QwenUpstreamError,
@@ -207,4 +208,46 @@ test("E: WAF upstreamCode maps completion and retryable error shapes to terminal
     assert.strictEqual(classified.code, "upstream_access_denied");
     assert.ok(!(classified instanceof UpstreamRateLimit));
   }
+});
+
+// Regression: error helpers must not let a generic upstreamStatus=502 override
+// the more specific, terminal WAF classification.
+test("E: sendOpenAIError preserves 403 for WAF errors carrying upstreamStatus=502", async () => {
+  const completionChallenge = new QwenUpstreamError(
+    "Qwen returned an anti-bot challenge instead of an SSE response.",
+    "waf_challenge",
+    502,
+  );
+  const fakeContext = {
+    json: (body: unknown, status: number) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      }),
+  } as any;
+
+  const response = sendOpenAIError(fakeContext, completionChallenge);
+  assert.strictEqual(response.status, 403);
+  const payload = await response.json();
+  assert.strictEqual(payload.error.code, "upstream_access_denied");
+  assert.strictEqual(payload.error.type, "permission_error");
+});
+
+// Generic upstream hints retain their existing precedence when no terminal
+// access-denial classification applies.
+test("E: sendOpenAIError still honors upstreamStatus=429 for non-WAF errors", async () => {
+  const cooldownError: any = new Error("All accounts on cooldown");
+  cooldownError.upstreamStatus = 429;
+  const fakeContext = {
+    json: (body: unknown, status: number) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      }),
+  } as any;
+
+  const response = sendOpenAIError(fakeContext, cooldownError);
+  assert.strictEqual(response.status, 429);
+  const payload = await response.json();
+  assert.strictEqual(payload.error.code, "rate_limit_exceeded");
 });
