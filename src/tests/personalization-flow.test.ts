@@ -192,3 +192,90 @@ test("Personalization: error propagation from syncQwenRequestPersonalization", a
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test("Personalization: structured WAF challenge on settings GET is terminal", async () => {
+  const originalFetch = globalThis.fetch;
+  let updateCalls = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("/api/v2/users/user/settings/update")) {
+      updateCalls++;
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("/api/v2/users/user/settings")) {
+      return new Response(
+        JSON.stringify({ success: false, data: { code: "waf_challenge" } }),
+        { status: 401, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return originalFetch(input, init);
+  }) as typeof globalThis.fetch;
+
+  try {
+    const { syncQwenRequestPersonalization } = await import("../services/qwen.ts");
+    const { WafChallengeError } = await import("../services/qwen-errors.ts");
+    await assert.rejects(
+      syncQwenRequestPersonalization("test instruction", "waf-get-test", {
+        model: "qwen3.7-plus",
+      }),
+      (error: unknown) => error instanceof WafChallengeError,
+    );
+    assert.equal(updateCalls, 0, "a WAF-blocked GET must not be followed by a POST");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Personalization: structured WAF challenge on settings update stays terminal", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("/api/v2/users/user/settings/update")) {
+      return new Response(
+        JSON.stringify({ success: false, data: { code: "waf_challenge" } }),
+        { status: 401, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/v2/users/user/settings")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            personalization: { instruction: "previous instruction", enable_for_new_chat: true },
+            ui: { largeTextAsFile: false, splitLargeChunks: false, autoTags: false, title: { auto: false } },
+            mcp_remind: false,
+            memory: { enable_memory: false, enable_history_memory: false },
+            tools_enabled: { web_search: false, code_interpreter: false },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return originalFetch(input, init);
+  }) as typeof globalThis.fetch;
+
+  try {
+    const { syncQwenRequestPersonalization } = await import("../services/qwen.ts");
+    const { WafChallengeError } = await import("../services/qwen-errors.ts");
+    const { classifyRetryAction } = await import("../routes/chat/retry-policy.ts");
+    let caught: unknown;
+    try {
+      await syncQwenRequestPersonalization("new instruction", "waf-post-test", {
+        model: "qwen3.7-plus",
+      });
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof WafChallengeError);
+    const policy = classifyRetryAction(caught);
+    assert.equal(policy.reason, "anti_bot");
+    assert.equal(policy.retryable, false);
+    assert.equal(policy.switchAccount, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
