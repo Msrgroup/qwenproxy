@@ -281,9 +281,6 @@ export function isAntiBotError(err: unknown): boolean {
   const code = errCode(err);
   const codeLower = code.toLowerCase();
   const message = errMessage(err).toLowerCase();
-  if (err instanceof RetryableQwenStreamError) {
-    return codeLower === "waf_challenge" || message.includes("anti-bot");
-  }
   return (
     code === "FAIL_SYS_USER_VALIDATE" ||
     code === "RGV587_ERROR" ||
