@@ -29,11 +29,16 @@ export function classifyError(err: unknown): QwenProxyError {
   // These errors are retryable upstream failures, not rate-limit responses.
   // RetryableQwenStreamError inherits UpstreamRateLimit for legacy behavior,
   // so classify the concrete network/upstream types before that base class.
-  if (err instanceof WafChallengeError) {
-    // A confirmed WAF/CAPTCHA response is an upstream access denial, not a
-    // transient gateway failure. Returning 502 encourages clients to retry
-    // the same denied request; 403 makes the terminal nature explicit.
-    return new UpstreamAccessDeniedError(err.message);
+  const upstreamCode = getQwenErrorCode(err)?.toLowerCase() || "";
+  if (err instanceof WafChallengeError || upstreamCode === "waf_challenge") {
+    // WAF challenges can arrive through multiple concrete error classes:
+    // personalization uses WafChallengeError, while completion responses may
+    // use QwenUpstreamError or RetryableQwenStreamError with upstreamCode.
+    // Normalize every confirmed shape to a terminal access denial.
+    const message = err instanceof Error
+      ? err.message
+      : "Qwen returned an upstream access challenge.";
+    return new UpstreamAccessDeniedError(message);
   }
 
   if (
