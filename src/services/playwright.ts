@@ -5270,8 +5270,12 @@ export async function closePlaywrightForAccount(
 // account's context so the next use re-initializes with the fresh device
 // identity (cookies/storage persist in the profile dir). Fire-and-forget — the
 // quarantine is already applied; a failed close must not abort it.
+const pendingWafContextResets = new Set<string>();
 setWafContextResetListener((accountId: string) => {
+  if (pendingWafContextResets.has(accountId)) return;
+  pendingWafContextResets.add(accountId);
   const deferred = runWhenAccountStreamsDrained(accountId, () => {
+    pendingWafContextResets.delete(accountId);
     if (!accountPages.has(accountId)) return;
     void closePlaywrightForAccount(accountId).catch((error: unknown) => {
       console.warn(
@@ -5285,6 +5289,8 @@ setWafContextResetListener((accountId: string) => {
     logger.warn(
       `[Playwright] Deferring WAF context reset for ${accountId} until active streams drain`,
     );
+  } else {
+    pendingWafContextResets.delete(accountId);
   }
 });
 
