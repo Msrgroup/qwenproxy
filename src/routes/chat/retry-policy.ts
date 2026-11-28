@@ -523,10 +523,18 @@ export function classifyRetryAction(
   // rotate to another account (each attempt re-syncs on its own account).
   // Do NOT park the account with a 300s cooldown: rotation across accounts
   // is already guarded by triedAccounts, preventing pool collapse.
-  // Preserve typed WAF failures from the personalization path before the
-  // broader PersonalizationSyncError branch can turn them into account rotation.
+  // A WAF/CAPTCHA challenge is an explicit upstream access denial, not a
+  // transient transport failure. Do not retry the same request or hop accounts:
+  // repeated automated attempts can amplify the block and evade the upstream's
+  // access decision. Surface the failure so the caller can wait or use an
+  // officially supported access path. Keep this before PersonalizationSyncError.
   if (err instanceof RetryableQwenStreamError && isAntiBotError(err)) {
-    return makeRetryAction("anti_bot");
+    return makeRetryAction("anti_bot", {
+      retryable: false,
+      switchAccount: false,
+      forceNewChat: false,
+      retryAfterMs: 0,
+    });
   }
 
   if (err instanceof PersonalizationSyncError) {
