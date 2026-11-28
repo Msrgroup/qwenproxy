@@ -30,8 +30,6 @@ import {
 } from "../core/model-registry.ts";
 import { type Page, type BrowserContext } from "patchright";
 import { withAccountPage, assertAntiBotHeaders, onBrowserContextCreated, isPlaywrightInitializing, isPlaywrightInitialized } from "./playwright.ts";
-import { recoverBaxiaCaptcha } from "./captcha-coordinator.ts";
-import { startBaxiaCaptchaWatcher } from "./captcha-solver.ts";
 import { looksLikeAntiBotChallengeText } from "./media-generation.ts";
 import { isAccountBusy } from "../core/account-concurrency.ts";
 import { formatAsciiTimezone, sanitizeHeaderForFetch } from "../utils/timezone.ts";
@@ -121,7 +119,6 @@ const BROWSER_ABORTERS_KEY = "__qwenProxyAborters";
 const BROWSER_STREAM_FLUSH_BYTES = 512;
 const BROWSER_STREAM_FLUSH_MS = 8;
 const METADATA_TIMEOUT_PER_PAYLOAD_MB_MS = 10_000;
-const POST_CAPTCHA_METADATA_GRACE_MS = 20_000;
 
 type BrowserStreamEvent = {
   type: "headers" | "chunk" | "done" | "error";
@@ -1470,7 +1467,6 @@ async function createQwenBrowserResponse(
         payloadMbForMetadata * METADATA_TIMEOUT_PER_PAYLOAD_MB_MS,
     ),
   );
-  let captchaWatcher: ReturnType<typeof startBaxiaCaptchaWatcher> | undefined;
 
   try {
     const startOperationTimeoutMs = Math.max(
@@ -1530,17 +1526,6 @@ async function createQwenBrowserResponse(
               (page as any).off?.("crash", onPageClosed);
             } catch {}
           };
-        }
-        if (config.captcha.enabled) {
-          captchaWatcher = startBaxiaCaptchaWatcher(
-            page,
-            metadataTimeoutMs,
-            {
-              maxAttempts: config.captcha.maxAttempts,
-              retryDelayMs: config.captcha.retryDelayMs,
-              settleMs: config.captcha.settleMs,
-            },
-          );
         }
         return page.evaluate(
           ({
@@ -1690,60 +1675,20 @@ async function createQwenBrowserResponse(
       throw new Error("Qwen browser stream failed to start");
     }
 
-    let captchaSolvedDuringMetadata = false;
     let metadataTimer: ReturnType<typeof setTimeout> | undefined;
     const metadataTimeoutPromise = new Promise<never>((_, reject) => {
-      const fail = () =>
-        reject(
-          new Error(
-            `Qwen browser stream timed out waiting for response headers after ${metadataTimeoutMs}ms${
-              captchaSolvedDuringMetadata
-                ? " (captcha solved; original request did not resume)"
-                : ""
-            }`,
-          ),
-        );
-      metadataTimer = setTimeout(fail, metadataTimeoutMs);
+      metadataTimer = setTimeout(
+        () => reject(new Error(`Qwen browser stream timed out waiting for response headers after ${metadataTimeoutMs}ms`)),
+        metadataTimeoutMs,
+      );
       metadataTimer.unref?.();
-
-      // When the watcher solves a challenge while headers have not arrived, the
-      // original background fetch often remains stalled. Give it a short grace
-      // window; if nothing arrives, the caller retries with fresh headers.
-      if (captchaWatcher) {
-        void captchaWatcher.promise
-          .then((solved) => {
-            if (!solved) return;
-            captchaSolvedDuringMetadata = true;
-            if (metadataTimer) {
-              clearTimeout(metadataTimer);
-              metadataTimer = setTimeout(fail, POST_CAPTCHA_METADATA_GRACE_MS);
-              metadataTimer.unref?.();
-            }
-          })
-          .catch(() => undefined);
-      }
     });
-
     let metadata: BrowserStreamMetadata;
     try {
       metadata = await Promise.race([
-        waitForBrowserStreamMetadata(
-          requestId,
-          metadataTimeoutMs + POST_CAPTCHA_METADATA_GRACE_MS,
-        ),
+        waitForBrowserStreamMetadata(requestId, metadataTimeoutMs),
         metadataTimeoutPromise,
       ]);
-    } catch (error) {
-      if (
-        captchaSolvedDuringMetadata &&
-        error instanceof Error &&
-        error.message.includes("timed out waiting for response headers")
-      ) {
-        const retryableError = new Error(error.message);
-        (retryableError as any).captchaSolvedDuringMetadata = true;
-        throw retryableError;
-      }
-      throw error;
     } finally {
       if (metadataTimer) clearTimeout(metadataTimer);
     }
@@ -1794,11 +1739,8 @@ async function createQwenBrowserResponse(
         : undefined,
     });
   } catch (error) {
-    captchaWatcher?.stop();
     await cancel().catch(() => {});
     throw error;
-  } finally {
-    captchaWatcher?.stop();
   }
 }
 
@@ -2049,22 +1991,9 @@ async function syncQwenRequestPersonalizationInternal(
   // should be a valid dictionary..." — the body is not parsed as a JSON object).
   ({ raw, json } = await attemptPost(requestHeaders));
 
-  // WAF Challenge fast detection and recovery
   if (looksLikeAntiBotChallengeText(raw)) {
-    if (accountId) {
-      try {
-        const solved = await recoverBaxiaCaptcha(accountId, "personalization", {
-          challengeBody: raw,
-        });
-        if (solved) {
-          ({ raw, json } = await attemptPost(requestHeaders));
-        }
-      } catch {}
-    }
-    if (looksLikeAntiBotChallengeText(raw)) {
-      logger.warn(`[Qwen] WAF challenge detected during personalization for ${cacheKey}; propagating typed WAF error for account isolation`);
-      throw new WafChallengeError();
-    }
+    logger.warn(`[Qwen] WAF challenge detected during personalization for ${cacheKey}; stopping without automated recovery`);
+    throw new WafChallengeError();
   }
 
   // Layer 2: On 401/Unauthorized → refresh session and retry once
@@ -3466,33 +3395,6 @@ async function createQwenStreamInternal(
     };
 
     let response!: Response;
-    let captchaRecoveryAttempted = false;
-    const retryAfterCaptchaRecovery = async (
-      label: string,
-      challengeBody: string,
-    ): Promise<boolean> => {
-      if (captchaRecoveryAttempted || !accountId) return false;
-      captchaRecoveryAttempted = true;
-
-      const solved = await recoverBaxiaCaptcha(accountId, label, {
-        challengeBody,
-      });
-      if (!solved) return false;
-
-      // The challenge may have rotated bx-* values or session cookies. Refresh
-      // them only after the visible challenge was solved, then replay the same
-      // payload on the same account.
-      const refreshed = await getQwenHeaders(true, accountId);
-      activeHeaders = refreshed.headers;
-      if (config.captcha.retryDelayMs > 0) {
-        await sleep(config.captcha.retryDelayMs);
-      }
-      ensureNotAborted();
-      response = await fetchCompletion(activeHeaders);
-      return true;
-    };
-
-    let captchaMetadataRetryAttempted = false;
     const throwFetchCompletionError = (error: unknown): never => {
       const errorMsg = error instanceof Error ? error.message : String(error);
       // Treat network errors (fetch failed, timeout, DNS, first-byte stall,
@@ -3511,36 +3413,7 @@ async function createQwenStreamInternal(
       phase("fetch");
       response = await fetchCompletion(activeHeaders);
     } catch (error) {
-      // The challenge was solved while waiting for headers, but the original
-      // background fetch did not resume. Replay the same payload on the same
-      // account with fresh headers instead of failing as an unknown error.
-      if (
-        (error as any)?.captchaSolvedDuringMetadata &&
-        accountId &&
-        !captchaMetadataRetryAttempted
-      ) {
-        captchaMetadataRetryAttempted = true;
-        logger.warn(
-          "[Qwen] Completion headers timed out after captcha recovery; retrying with fresh headers",
-          {
-            accountId,
-            chatId: chatSessionId ?? "new",
-          },
-        );
-        const refreshed = await getQwenHeaders(true, accountId);
-        activeHeaders = refreshed.headers;
-        if (config.captcha.retryDelayMs > 0) {
-          await sleep(config.captcha.retryDelayMs);
-        }
-        try {
-          ensureNotAborted();
-          response = await fetchCompletion(activeHeaders);
-        } catch (retryError) {
-          throwFetchCompletionError(retryError);
-        }
-      } else {
-        throwFetchCompletionError(error);
-      }
+      throwFetchCompletionError(error);
     }
 
     let responseContentType = response.headers.get("content-type") || "";
@@ -3563,17 +3436,6 @@ async function createQwenStreamInternal(
         const preview = await readResponsePreview(response);
         const htmlBody = isHtmlResponseBody(preview);
         const antiBotChallenge = isWafChallengeResponse(preview);
-
-        if (
-          antiBotChallenge &&
-          (await retryAfterCaptchaRecovery(
-            `chat ${chatSessionId ?? "new"}`,
-            preview,
-          ))
-        ) {
-          retriedNonSseResponse = true;
-          continue;
-        }
 
         if (!antiBotChallenge && !retriedNonSseResponse) {
           retriedNonSseResponse = true;
@@ -3640,17 +3502,6 @@ async function createQwenStreamInternal(
         const htmlResponse = isHtmlResponseBody(errText);
         const antiBotChallenge = isWafChallengeResponse(errText);
         if (antiBotChallenge || htmlResponse) {
-          if (
-            antiBotChallenge &&
-            (await retryAfterCaptchaRecovery(
-              `chat ${chatSessionId ?? "new"}`,
-              errText,
-            ))
-          ) {
-            retriedNonSseResponse = true;
-            continue;
-          }
-
           if (!antiBotChallenge && !retriedNonSseResponse) {
             retriedNonSseResponse = true;
             const refreshed = await getQwenHeaders(true, accountId);
@@ -3731,29 +3582,16 @@ async function createQwenStreamInternal(
         : await readResponsePreview(response);
       const antiBotChallenge = isWafChallengeResponse(errText);
 
-      if (
-        antiBotChallenge &&
-        (await retryAfterCaptchaRecovery(
-          `chat ${chatSessionId ?? "new"}`,
-          errText,
-        ))
-      ) {
-        const recoveredContentType = response.headers.get("content-type") || "";
-        if (
-          response.ok &&
-          response.body &&
-          recoveredContentType.includes("text/event-stream")
-        ) {
-          return {
-            stream: wrapUpstreamStream(response.body, controller),
-            headers: activeHeaders,
-            uiSessionId: chatSessionId || "",
-            controller,
-            accountId: accountId ?? "global",
-            createdNewChat,
-            tokenEstimationContext,
-          };
-        }
+      // A WAF denial can arrive with an HTTP 502/503/504 status as well as
+      // 403/HTML. Classify the challenge before generic availability handling
+      // so an explicit access denial is never retried as a transport failure.
+      if (antiBotChallenge) {
+        logger.warn("[Qwen] Completion returned an upstream WAF challenge; stopping without automated recovery.", {
+          accountId: accountId ?? "global",
+          chatId: chatSessionId ?? "new",
+          status: response.status,
+        });
+        throw withCreatedChatMetadata(new WafChallengeError());
       }
 
       // Handle 502/503/504 as retryable upstream unavailability

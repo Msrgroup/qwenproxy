@@ -15,7 +15,6 @@ import {
 import { mapClientModelToQwen } from "../../core/model-alias.ts";
 import { markAccountSuccessful, markAccountFailed, getAccountsByPriority } from "../../core/account-priority.ts";
 import { recordWafHardBlock, noteWafRecovery, getGlobalWafCircuitState } from "../../core/waf-isolation.ts";
-import { isCaptchaRecoveryInBackoff } from "../../services/captcha-coordinator.ts";
 import { loadAccounts, type QwenAccount } from "../../core/accounts.ts";
 import { config, type ChatMode } from "../../core/config.ts";
 import { ClientAbortedError, ServiceUnavailable, UpstreamRateLimit, ValidationError } from "../../core/errors.ts";
@@ -83,9 +82,6 @@ import {
 	isTerminalLocalError,
 	shouldRetryInvalidInputOnSameAccount,
 } from "./retry-policy.ts";
-
-/** How many alternate accounts a single request may try after a WAF challenge. */
-const MAX_ANTI_BOT_ROTATIONS = 3;
 
 /**
  * Hard deadline for the whole personalization sync. A normal sync takes ~2s;
@@ -538,7 +534,6 @@ export async function acquireUpstreamStream(
 	const configuredAccounts = resolved.configuredAccounts;
 	const triedAccountIds = new Set<string>();
 	let lastError: any = null;
-	let antiBotRotations = 0;
 
 	while (account) {
 		// A WAF burst may open the global circuit while this request is rotating
@@ -797,17 +792,16 @@ export async function acquireUpstreamStream(
 		}
 
 		if (stickyThreadAccountId === accountId) {
-			// A challenged sticky account must be allowed to fall through to the
-			// anti-bot handling below; otherwise the whole conversation dies on the
-			// account the WAF happened to pick.
-			const stickyAccountMustRotate =
+			// A challenged sticky account must reach the terminal WAF handling below;
+			// it must not be silently retried on another account.
+			const stickyAccountNeedsFailureHandling =
 				isAccountUnavailableError(lastError) ||
 				isAccountInitializationError(lastError) ||
 				isAntiBotError(lastError);
-			if (stickyAccountMustRotate) {
+			if (stickyAccountNeedsFailureHandling) {
 				if (!quotaInfo) {
 					console.warn(
-						`⚠️  [Chat] Sticky account unavailable (${isAntiBotError(lastError) ? "waf_challenge" : "upstream failure"}); trying another account with full context.`,
+						`⚠️  [Chat] Sticky account unavailable (${isAntiBotError(lastError) ? "waf_challenge" : "upstream failure"}); evaluating the failure policy.`,
 					);
 				}
 			} else {
@@ -815,39 +809,17 @@ export async function acquireUpstreamStream(
 			}
 		}
 
-		// The inner retry loop already replayed this account and tried to clear the
-		// challenge. Hand the request to one other account rather than failing it
-		// outright, then stop: walking the whole pool would only get every account
-		// challenged in turn and multiply the solver budget by the pool size.
+		// An explicit upstream WAF/CAPTCHA challenge is an access denial.
+		// Record the account-level quarantine and stop this request. Never retry
+		// on another account or alter browser identity to get around the denial.
 		if (isAntiBotError(lastError)) {
-			// Hard block: the challenge was NOT solved here. Quarantine with an
-			// escalating window AND rotate the device fingerprint + reset the
-			// browser context, so the account does not return from cooldown on the
-			// same identity the WAF already flagged (upstream account-isolation).
 			recordWafHardBlock(accountId);
-
-			if (antiBotRotations >= MAX_ANTI_BOT_ROTATIONS) {
-				console.warn(
-					`⚠️  [Chat] WAF challenge retries exhausted | ${accountEmail} | no further rotation`,
-				);
-				break;
-			}
-
-			const nextAfterChallenge = getNextAvailableAccount(triedAccountIds, quotaModel);
-			if (!nextAfterChallenge) {
-				console.warn(
-					`⚠️  [Chat] WAF challenge retries exhausted | ${accountEmail} | no other account available`,
-				);
-				break;
-			}
-
-			antiBotRotations++;
 			console.warn(
-				`🔄 [Chat] WAF challenge on ${accountEmail}; retrying on ${maskEmail(nextAfterChallenge.email)}`,
+				`🚫 [Chat] Upstream WAF challenge on ${accountEmail}; stopping without retry or account rotation.`,
 			);
-			account = nextAfterChallenge;
-			continue;
+			break;
 		}
+
 
 		if (isToolcallDebugEnabled()) {
 			logger.debug("[chat] account failed, rotating", {
@@ -1359,18 +1331,11 @@ async function tryCreateStreamWithRetry(
 				const acquireDeadline = new Promise<never>((_, reject) => {
 					const checkDeadline = async () => {
 						try {
-							const { isCaptchaRecoveryActive } = await import(
-								"../../services/captcha-coordinator.ts"
-							);
 							const { isPlaywrightInitializing } = await import(
 								"../../services/playwright.ts"
 							);
-							if (
-								currentAccountId &&
-								(isCaptchaRecoveryActive(currentAccountId) ||
-									isPlaywrightInitializing(currentAccountId))
-							) {
-								// Captcha solver is actively solving puzzle or browser is launching/initializing; extend deadline by 30s
+							if (currentAccountId && isPlaywrightInitializing(currentAccountId)) {
+								// Browser startup/initialization is still in progress; extend the deadline.
 								acquireDeadlineTimer = setTimeout(checkDeadline, 30_000);
 								acquireDeadlineTimer.unref?.();
 								return;
@@ -1708,17 +1673,6 @@ async function tryCreateStreamWithRetry(
 		// bound for the next turn.
 		if (policy.reason === "corrupted_chat_history") {
 			invalidateLogicalThreadParent(params.sessionId);
-		}
-
-		// If captcha recovery on this account already failed and is in its 30s
-		// backoff window, same-account retries will only hit `recovery_skipped`
-		// and waste time/RAM re-sending large payloads. Exit immediately so the
-		// outer loop quarantines this account and switches to a fresh one.
-		if (
-			policy.reason === "anti_bot" &&
-			isCaptchaRecoveryInBackoff(currentAccountId)
-		) {
-			return { success: false, error: err };
 		}
 
 		// A generic invalid_input is often a stale/corrupted upstream chat rather

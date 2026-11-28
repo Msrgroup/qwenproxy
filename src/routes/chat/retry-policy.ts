@@ -281,9 +281,6 @@ export function isAntiBotError(err: unknown): boolean {
   const code = errCode(err);
   const codeLower = code.toLowerCase();
   const message = errMessage(err).toLowerCase();
-  if (err instanceof RetryableQwenStreamError) {
-    return codeLower === "waf_challenge" || message.includes("anti-bot");
-  }
   return (
     code === "FAIL_SYS_USER_VALIDATE" ||
     code === "RGV587_ERROR" ||
@@ -528,7 +525,7 @@ export function classifyRetryAction(
   // repeated automated attempts can amplify the block and evade the upstream's
   // access decision. Surface the failure so the caller can wait or use an
   // officially supported access path. Keep this before PersonalizationSyncError.
-  if (err instanceof RetryableQwenStreamError && isAntiBotError(err)) {
+  if (isAntiBotError(err)) {
     return makeRetryAction("anti_bot", {
       retryable: false,
       switchAccount: false,
@@ -643,13 +640,6 @@ export function classifyRetryAction(
     // same doomed request and cooldown-marking accounts for ~5 hours.
     if (isModelNotFoundError(err)) {
       return makeRetryAction("model_not_found", { retryable: false });
-    }
-
-    if (isAntiBotError(err)) {
-      // WAF/captcha is only identified here. Retry the same request on the
-      // same account immediately; recovery, cooldown and account rotation are
-      // intentionally left out so the failure path stays observable.
-      return makeRetryAction("anti_bot");
     }
 
     if (isQuotaLikeError(err)) {

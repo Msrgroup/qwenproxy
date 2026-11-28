@@ -1,22 +1,14 @@
 /**
- * WAF hard-block contingency (aligned with upstream account-isolation.ts).
+ * An explicit upstream WAF/CAPTCHA denial is handled fail-closed:
+ * - escalate the affected account's quarantine window (×2, capped),
+ * - track distinct-account blocks and pause new admissions during a burst.
  *
- * When a Baxia/TMD challenge could NOT be solved, quarantining the account is
- * not enough: the fingerprint seed is derived from the accountId, so the
- * account returns from cooldown on the SAME device identity the WAF already
- * flagged, and the challenge re-propagates immediately. The contingency here:
- *  - escalates the quarantine window per consecutive hard block (×2, capped),
- *  - rotates the account's fingerprint seed (fresh device identity),
- *  - closes the account's Playwright context so the next use re-initializes
- *    with the rotated profile (cookies/storage persist in the profile dir).
- *
- * Per-account quarantine remains isolated. The separate global circuit only
- * pauses admission of new streams after a burst across distinct accounts.
+ * This module does not rotate browser fingerprints, reset browser identity,
+ * solve challenges, or move the request to another account.
  */
 import { config } from "./config.ts";
 import { logger } from "./logger.ts";
 import { markAccountRateLimited } from "./account-manager.ts";
-import { rotateFingerprintSeed } from "../services/fingerprint.ts";
 
 const ESCALATION_FACTOR = 2;
 const MAX_CONSECUTIVE_FOR_ESCALATION = 4;
@@ -95,20 +87,8 @@ export function resetGlobalWafCircuit(): void {
 
 export interface WafBlockResult {
   cooldownMs: number;
-  fingerprintRotated: true;
+  fingerprintRotated: false;
   escalated: boolean;
-}
-
-type ContextResetListener = (accountId: string) => void | Promise<void>;
-let contextResetListener: ContextResetListener | null = null;
-
-/**
- * Register the hook that physically resets an account's browser context after
- * a fingerprint rotation. Injected by the Playwright layer so this module
- * stays decoupled from it (and unit-testable without a browser).
- */
-export function setWafContextResetListener(fn: ContextResetListener | null): void {
-  contextResetListener = fn;
 }
 
 function getState(accountId: string): WafBlockState {
@@ -125,8 +105,8 @@ export function getWafHardBlockCount(accountId: string): number {
 }
 
 /**
- * Record an unsolvable WAF challenge on `accountId`: quarantine (escalating),
- * rotate the device fingerprint, and reset the browser context.
+ * Record an upstream WAF access denial on `accountId`: quarantine (escalating)
+ * and update the global circuit. Browser identity is deliberately untouched.
  */
 export function recordWafHardBlock(accountId: string): WafBlockResult {
   const state = getState(accountId);
@@ -146,26 +126,13 @@ export function recordWafHardBlock(accountId: string): WafBlockResult {
     markAccountRateLimited(accountId, cooldownMs, "WafChallenge");
   }
 
-  rotateFingerprintSeed(accountId);
   logger.warn(
-    `[WafIsolation] Hard WAF block on ${accountId}: fingerprint rotated (streak ${state.consecutiveHardBlocks}), quarantined ${Math.round(cooldownMs / 1000)}s`,
+    `[WafIsolation] Upstream WAF denial on ${accountId}: quarantined ${Math.round(cooldownMs / 1000)}s (streak ${state.consecutiveHardBlocks}); browser identity unchanged`,
   );
-
-  if (contextResetListener) {
-    // Best-effort: the next use re-initializes the context with the rotated
-    // profile; a failed close must not abort the quarantine.
-    void Promise.resolve(contextResetListener(accountId)).catch((error: unknown) => {
-      logger.warn(
-        `[WafIsolation] Context reset listener failed for ${accountId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    });
-  }
 
   return {
     cooldownMs,
-    fingerprintRotated: true,
+    fingerprintRotated: false,
     escalated: state.consecutiveHardBlocks > 1,
   };
 }

@@ -47,7 +47,7 @@ test("rotateFingerprintSeed changes the device identity deterministically", () =
   clearFingerprintCache();
 });
 
-test("hard WAF block rotates the fingerprint and quarantines the account", () => {
+test("hard WAF block quarantines the account without changing browser identity", () => {
   clearFingerprintCache();
   const acc = "waf-hard-1";
   clearAccountCooldown(acc);
@@ -55,11 +55,11 @@ test("hard WAF block rotates the fingerprint and quarantines the account", () =>
 
   const result = recordWafHardBlock(acc);
 
-  assert.equal(result.fingerprintRotated, true);
-  assert.notEqual(
+  assert.equal(result.fingerprintRotated, false);
+  assert.equal(
     getFingerprintProfile(acc).seed,
     before.seed,
-    "recovery must NOT return on the fingerprint the WAF already flagged",
+    "WAF quarantine must not mutate browser identity",
   );
   const cd = getAccountCooldownInfo(acc);
   assert.ok(cd, "account must be quarantined after a hard block");
