@@ -214,6 +214,26 @@ export interface StreamCreationFailure {
 	retryAfterMs?: number;
 }
 
+function createGlobalWafCircuitFailure(
+	completionId: string,
+): StreamCreationFailure | null {
+	const circuit = getGlobalWafCircuitState();
+	if (!circuit.open) return null;
+
+	const retryAfterMs = circuit.retryAfterMs;
+	const error = new ServiceUnavailable(
+		`Qwen upstream temporarily paused by the global WAF circuit breaker. Retry in about ${Math.max(1, Math.ceil(retryAfterMs / 1000))}s.`,
+	) as ServiceUnavailable & {
+		retryAfterMs: number;
+		upstreamStatus: number;
+		wafCircuitOpen: boolean;
+	};
+	error.retryAfterMs = retryAfterMs;
+	error.upstreamStatus = 503;
+	error.wafCircuitOpen = true;
+	return { error, completionId, allOnCooldown: false, retryAfterMs };
+}
+
 export interface AcquireParams {
 	finalPrompt: string;
 	fullPrompt: string;
@@ -442,17 +462,8 @@ export async function acquireUpstreamStream(
 	} = params;
 
 	const completionId = "chatcmpl-" + uuidv4();
-	const wafCircuit = getGlobalWafCircuitState();
-	if (wafCircuit.open) {
-		const retryAfterMs = wafCircuit.retryAfterMs;
-		const circuitError = new ServiceUnavailable(
-			`Qwen upstream temporarily paused by the global WAF circuit breaker. Retry in about ${Math.max(1, Math.ceil(retryAfterMs / 1000))}s.`,
-		) as ServiceUnavailable & { retryAfterMs: number; upstreamStatus: number; wafCircuitOpen: boolean };
-		circuitError.retryAfterMs = retryAfterMs;
-		circuitError.upstreamStatus = 503;
-		circuitError.wafCircuitOpen = true;
-		return { error: circuitError, completionId, allOnCooldown: false, retryAfterMs };
-	}
+	const initialCircuitFailure = createGlobalWafCircuitFailure(completionId);
+	if (initialCircuitFailure) return initialCircuitFailure;
 	// Sticky thread binding is independent of forceNewChat. forceNewChat only
 	// means "open a fresh upstream chat", not "forget which account owned the
 	// logical conversation".
@@ -530,6 +541,11 @@ export async function acquireUpstreamStream(
 	let antiBotRotations = 0;
 
 	while (account) {
+		// A WAF burst may open the global circuit while this request is rotating
+		// between accounts. Do not start another upstream attempt after it opens.
+		const circuitFailure = createGlobalWafCircuitFailure(completionId);
+		if (circuitFailure) return circuitFailure;
+
 		const accountId = account.id;
 		const accountEmail = maskEmail(account.email);
 
