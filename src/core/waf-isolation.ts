@@ -63,6 +63,10 @@ export function getGlobalWafCircuitState(now = Date.now()): GlobalWafCircuitStat
 }
 
 function recordGlobalWafBlock(accountId: string, now: number): void {
+  if (globalWafOpenUntil > 0 && globalWafOpenUntil <= now) {
+    globalWafOpenUntil = 0;
+    globalWafBlocks = [];
+  }
   globalWafBlocks = globalWafBlocks.filter(
     (block) => now - block.timestamp < GLOBAL_WAF_WINDOW_MS,
   );
