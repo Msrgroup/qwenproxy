@@ -247,6 +247,16 @@ test("classifyRetryAction: plain WAF challenge fails closed without retry or acc
   assert.equal(action.reason, "anti_bot");
 });
 
+test("classifyRetryAction: typed CAPTCHA text without an upstream code also fails closed", () => {
+  const err = new RetryableQwenStreamError("CAPTCHA verification required", 0);
+  const action = classifyRetryAction(err);
+  assert.equal(action.retryable, false);
+  assert.equal(action.switchAccount, false);
+  assert.equal(action.forceNewChat, false);
+  assert.equal(action.retryWithFullPrompt, false);
+  assert.equal(action.reason, "anti_bot");
+});
+
 test("classifyRetryAction: Not_Found model not found is terminal (no retry)", () => {
   const err = Object.assign(
     new Error("Qwen upstream error: Not_Found: Model not found."),
