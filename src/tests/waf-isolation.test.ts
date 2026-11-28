@@ -21,9 +21,12 @@ import {
   clearAccountCooldown,
 } from "../core/account-manager.ts";
 import {
+  getStream,
+  hasActiveStreamsForAccount,
   registerStream,
   removeStream,
   runWhenAccountStreamsDrained,
+  transferStream,
 } from "../core/stream-registry.ts";
 import { WafChallengeError } from "../services/qwen-errors.ts";
 import { classifyRetryAction } from "../routes/chat/retry-policy.ts";
@@ -171,4 +174,72 @@ test("WAF during personalization is classified as anti-bot, not generic personal
   assert.equal(action.retryable, true);
   assert.equal(action.switchAccount, false);
   assert.equal(action.reason, "anti_bot");
+});
+
+
+test("stream registry transfer is atomic for deferred WAF context resets", () => {
+  const accountId = "waf-stream-transfer";
+  const originalKey = "waf-stream-transfer-original";
+  const retryKey = "waf-stream-transfer-retry";
+  const originalController = new AbortController();
+  const retryController = new AbortController();
+  let resetCalled = false;
+
+  const entry = (abortController: AbortController) => ({
+    abortController,
+    accountId,
+    uiSessionId: "waf-stream-transfer-session",
+    targetResponseId: "",
+    headers: {},
+  });
+  registerStream(originalKey, entry(originalController));
+  registerStream(retryKey, entry(retryController));
+  runWhenAccountStreamsDrained(accountId, () => {
+    resetCalled = true;
+  });
+
+  assert.equal(transferStream(retryKey, originalKey, ""), true);
+  assert.equal(getStream(retryKey), undefined);
+  assert.equal(getStream(originalKey)?.abortController, retryController);
+  assert.equal(hasActiveStreamsForAccount(accountId), true);
+  assert.equal(resetCalled, false);
+  assert.equal(retryController.signal.aborted, false);
+
+  removeStream(originalKey);
+  assert.equal(resetCalled, true);
+  assert.equal(retryController.signal.aborted, false);
+});
+
+test("stream transfer drains the superseded account without draining the new one", () => {
+  const oldAccountId = "waf-stream-transfer-old-account";
+  const newAccountId = "waf-stream-transfer-new-account";
+  const originalKey = "waf-stream-transfer-cross-original";
+  const retryKey = "waf-stream-transfer-cross-retry";
+  let oldAccountReset = false;
+  let newAccountReset = false;
+
+  const entry = (accountId: string) => ({
+    abortController: new AbortController(),
+    accountId,
+    uiSessionId: "waf-stream-transfer-cross-session",
+    targetResponseId: "",
+    headers: {},
+  });
+  registerStream(originalKey, entry(oldAccountId));
+  registerStream(retryKey, entry(newAccountId));
+  runWhenAccountStreamsDrained(oldAccountId, () => {
+    oldAccountReset = true;
+  });
+  runWhenAccountStreamsDrained(newAccountId, () => {
+    newAccountReset = true;
+  });
+
+  assert.equal(transferStream(retryKey, originalKey, ""), true);
+  assert.equal(oldAccountReset, true);
+  assert.equal(newAccountReset, false);
+  assert.equal(hasActiveStreamsForAccount(oldAccountId), false);
+  assert.equal(hasActiveStreamsForAccount(newAccountId), true);
+
+  removeStream(originalKey);
+  assert.equal(newAccountReset, true);
 });
