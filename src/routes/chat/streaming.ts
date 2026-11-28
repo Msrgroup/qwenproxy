@@ -43,7 +43,6 @@ import {
 import {
   getStream,
   markStreamEmitted,
-  registerStream,
   removeStream,
   transferStream,
   updateStreamSessionId,
