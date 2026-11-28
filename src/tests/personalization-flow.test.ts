@@ -279,3 +279,26 @@ test("Personalization: structured WAF challenge on settings update stays termina
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test("Personalization: structured WAF 401 is not treated as expired authentication", async () => {
+  const { isBrowserUnauthorizedPayload } = await import("../services/qwen.ts");
+  const waf = JSON.stringify({ success: false, data: { code: "waf_challenge" } });
+  const unauthorized = JSON.stringify({ success: false, data: { code: "Unauthorized" } });
+
+  assert.equal(
+    isBrowserUnauthorizedPayload(401, "application/json", waf),
+    false,
+    "a WAF denial must not trigger token refresh or request replay",
+  );
+  assert.equal(
+    isBrowserUnauthorizedPayload(401, "application/json", unauthorized),
+    true,
+    "a genuine unauthorized response must still trigger token refresh",
+  );
+  assert.equal(
+    isBrowserUnauthorizedPayload(401, "text/html", "<html>login</html>"),
+    true,
+    "an unstructured 401 must retain the existing auth-refresh behavior",
+  );
+});
