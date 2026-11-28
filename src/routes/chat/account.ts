@@ -793,14 +793,13 @@ export async function acquireUpstreamStream(
 		}
 
 		if (stickyThreadAccountId === accountId) {
-			// A challenged sticky account must be allowed to fall through to the
-			// anti-bot handling below; otherwise the whole conversation dies on the
-			// account the WAF happened to pick.
-			const stickyAccountMustRotate =
+			// A challenged sticky account must reach the terminal WAF handling below;
+			// it must not be silently retried on another account.
+			const stickyAccountNeedsFailureHandling =
 				isAccountUnavailableError(lastError) ||
 				isAccountInitializationError(lastError) ||
 				isAntiBotError(lastError);
-			if (stickyAccountMustRotate) {
+			if (stickyAccountNeedsFailureHandling) {
 				if (!quotaInfo) {
 					console.warn(
 						`⚠️  [Chat] Sticky account unavailable (${isAntiBotError(lastError) ? "waf_challenge" : "upstream failure"}); evaluating the failure policy.`,
