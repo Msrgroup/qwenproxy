@@ -251,3 +251,43 @@ test("E: sendOpenAIError still honors upstreamStatus=429 for non-WAF errors", as
   const payload = await response.json();
   assert.strictEqual(payload.error.code, "rate_limit_exceeded");
 });
+
+
+// A global WAF circuit is a temporary 503 admission pause. Expose its
+// remaining duration through the standard Retry-After header so API clients
+// back off instead of immediately repeating requests during the open window.
+test("F: sendOpenAIError forwards retryAfterMs as a standard Retry-After header", async () => {
+  const circuitError = new ServiceUnavailable(
+    "Qwen upstream temporarily paused by the global WAF circuit breaker.",
+  ) as ServiceUnavailable & { retryAfterMs: number };
+  circuitError.retryAfterMs = 29_500;
+  const fakeContext = {
+    json: (body: unknown, status: number, headers?: Record<string, string>) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json", ...headers },
+      }),
+  } as any;
+
+  const response = sendOpenAIError(fakeContext, circuitError);
+  assert.strictEqual(response.status, 503);
+  assert.strictEqual(response.headers.get("retry-after"), "30");
+  const payload = await response.json();
+  assert.strictEqual(payload.error.code, "service_degraded");
+});
+
+test("F: errors without an explicit retry delay do not invent Retry-After", () => {
+  const fakeContext = {
+    json: (body: unknown, status: number, headers?: Record<string, string>) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json", ...headers },
+      }),
+  } as any;
+  const response = sendOpenAIError(
+    fakeContext,
+    new ServiceUnavailable("Temporary service failure"),
+  );
+  assert.strictEqual(response.status, 503);
+  assert.strictEqual(response.headers.get("retry-after"), null);
+});
