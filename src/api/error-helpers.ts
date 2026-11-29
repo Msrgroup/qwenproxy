@@ -96,6 +96,21 @@ export function sendOpenAIError(
       headers: { "content-type": "application/json" },
     });
   }
+  // Preserve explicit upstream/circuit-breaker backoff hints for clients.
+  // In particular, the global WAF circuit returns 503 with retryAfterMs; without
+  // the standard header, compatible clients may immediately hammer the proxy
+  // again while new upstream admissions are still paused.
+  const retryAfterMs = (err as { retryAfterMs?: unknown } | null)?.retryAfterMs;
+  if (
+    typeof retryAfterMs === "number" &&
+    Number.isFinite(retryAfterMs) &&
+    retryAfterMs > 0
+  ) {
+    const retryAfterSeconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
+    return c.json(body, qwenProxyErr.statusCode, {
+      "Retry-After": String(retryAfterSeconds),
+    });
+  }
   return c.json(body, qwenProxyErr.statusCode);
 }
 
