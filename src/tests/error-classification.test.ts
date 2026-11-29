@@ -291,3 +291,20 @@ test("F: errors without an explicit retry delay do not invent Retry-After", () =
   assert.strictEqual(response.status, 503);
   assert.strictEqual(response.headers.get("retry-after"), null);
 });
+
+
+test("F: terminal WAF 403 never receives a Retry-After hint", () => {
+  const fakeContext = {
+    json: (body: unknown, status: number, headers?: Record<string, string>) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json", ...headers },
+      }),
+  } as any;
+  const response = sendOpenAIError(
+    fakeContext,
+    new WafChallengeError("Qwen anti-bot challenge blocked this request."),
+  );
+  assert.strictEqual(response.status, 403);
+  assert.strictEqual(response.headers.get("retry-after"), null);
+});
